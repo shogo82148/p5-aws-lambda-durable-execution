@@ -28,4 +28,7 @@ cover_db/
 
 MYMETA.*
 
-/AWS-Lambda-DurableExecution-*
+/aws-lambda-*
+/.perl-layler/
+*.zip
+/examples/durable/extlocal/

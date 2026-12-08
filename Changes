@@ -1,6 +1,5 @@
 Revision history for Perl extension AWS-Lambda-DurableExecution
 
 {{$NEXT}}
-
     - original version
-
+    - Support AWS Lambda durable functions.
