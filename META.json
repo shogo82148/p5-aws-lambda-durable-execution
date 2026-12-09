@@ -1,12 +1,12 @@
 {
-   "abstract" : "It's new $module",
+   "abstract" : "AWS Lambda durable functions in Perl.",
    "author" : [
       "ICHINOSE Shogo <shogo82148@gmail.com>"
    ],
    "dynamic_config" : 0,
    "generated_by" : "Minilla/v3.1.29, CPAN::Meta::Converter version 2.150013",
    "license" : [
-      "perl_5"
+      "mit"
    ],
    "meta-spec" : {
       "url" : "http://search.cpan.org/perldoc?CPAN::Meta::Spec",
@@ -33,25 +33,53 @@
       },
       "develop" : {
          "requires" : {
+            "CPAN::Uploader" : "0",
+            "Minilla" : "0",
+            "Software::License::MIT" : "0",
             "Test::CPAN::Meta" : "0",
             "Test::MinimumVersion::Fast" : "0.04",
             "Test::PAUSE::Permissions" : "0.07",
             "Test::Pod" : "1.41",
-            "Test::Spellunker" : "v0.2.7"
+            "Test::Spellunker" : "v0.2.7",
+            "Version::Next" : "0"
          }
       },
       "runtime" : {
          "requires" : {
-            "perl" : "5.008001"
+            "Digest::MD5" : "0",
+            "Digest::SHA" : "0",
+            "Encode" : "0",
+            "HTTP::Tiny" : "0.076",
+            "IO::Socket::SSL" : "1.56",
+            "JSON::XS" : "4.0",
+            "MIME::Base64" : "0",
+            "Net::SSLeay" : "1.49",
+            "Storable" : "0",
+            "Time::HiRes" : "0",
+            "perl" : "5.026000"
          }
       },
       "test" : {
          "requires" : {
-            "Test::More" : "0.98"
+            "Plack" : "1.0047",
+            "Test::Deep" : "1.128",
+            "Test::More" : "0.98",
+            "Test::TCP" : "2.19"
          }
       }
    },
    "release_status" : "unstable",
+   "resources" : {
+      "bugtracker" : {
+         "web" : "https://github.com/shogo82148/p5-aws-lambda-durable-execution/issues"
+      },
+      "homepage" : "https://github.com/shogo82148/p5-aws-lambda-durable-execution",
+      "repository" : {
+         "type" : "git",
+         "url" : "https://github.com/shogo82148/p5-aws-lambda-durable-execution.git",
+         "web" : "https://github.com/shogo82148/p5-aws-lambda-durable-execution"
+      }
+   },
    "version" : "0.01",
    "x_serialization_backend" : "JSON::PP version 4.16",
    "x_static_install" : 1
