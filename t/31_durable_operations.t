@@ -5,9 +5,7 @@ use utf8;
 use Test::More;
 use Test::Deep;
 use JSON::XS qw(decode_json);
-use FindBin;
-use lib "$FindBin::Bin/lib";
-use DurableServiceMock;
+use AWS::Lambda::DurableExecution::Test::MemoryService;
 use AWS::Lambda::DurableExecution;
 use AWS::Lambda::DurableExecution::Serdes;
 use AWS::Lambda::DurableExecution::Retry qw(create_wait_strategy retry_none);
@@ -23,7 +21,7 @@ sub capture_stderr(&) {
 }
 
 subtest 'wait' => sub {
-    my $mock = DurableServiceMock->new;
+    my $mock = AWS::Lambda::DurableExecution::Test::MemoryService->new;
     $mock->start({});
     my %calls;
     my $handler = durable_execution(sub {
@@ -49,7 +47,7 @@ subtest 'wait' => sub {
 };
 
 subtest 'invalid wait duration' => sub {
-    my $mock = DurableServiceMock->new;
+    my $mock = AWS::Lambda::DurableExecution::Test::MemoryService->new;
     $mock->start({});
     my $handler = durable_execution(sub { $_[1]->wait(0); 'ok' }, client => $mock);
     my $out;
@@ -59,7 +57,7 @@ subtest 'invalid wait duration' => sub {
 };
 
 subtest 'create_callback' => sub {
-    my $mock = DurableServiceMock->new;
+    my $mock = AWS::Lambda::DurableExecution::Test::MemoryService->new;
     $mock->start({});
     my @sent;
     my $handler = durable_execution(sub {
@@ -88,7 +86,7 @@ subtest 'create_callback' => sub {
 };
 
 subtest 'create_callback with json serdes' => sub {
-    my $mock = DurableServiceMock->new;
+    my $mock = AWS::Lambda::DurableExecution::Test::MemoryService->new;
     $mock->start({});
     my $id;
     my $handler = durable_execution(sub {
@@ -104,7 +102,7 @@ subtest 'create_callback with json serdes' => sub {
 };
 
 subtest 'wait_for_callback' => sub {
-    my $mock = DurableServiceMock->new;
+    my $mock = AWS::Lambda::DurableExecution::Test::MemoryService->new;
     $mock->start({});
     my @submitted;
     my $handler = durable_execution(sub {
@@ -139,7 +137,7 @@ subtest 'wait_for_callback' => sub {
 };
 
 subtest 'wait_for_callback failure' => sub {
-    my $mock = DurableServiceMock->new;
+    my $mock = AWS::Lambda::DurableExecution::Test::MemoryService->new;
     $mock->start({});
     my ($id, $caught);
     my $handler = durable_execution(sub {
@@ -161,7 +159,7 @@ subtest 'wait_for_callback failure' => sub {
 };
 
 subtest 'invoke' => sub {
-    my $mock = DurableServiceMock->new;
+    my $mock = AWS::Lambda::DurableExecution::Test::MemoryService->new;
     $mock->start({});
     my $handler = durable_execution(sub {
         my ($event, $ctx) = @_;
@@ -183,7 +181,7 @@ subtest 'invoke' => sub {
 };
 
 subtest 'wait_for_callback with json serdes' => sub {
-    my $mock = DurableServiceMock->new;
+    my $mock = AWS::Lambda::DurableExecution::Test::MemoryService->new;
     $mock->start({});
     my $id;
     my $handler = durable_execution(sub {
@@ -204,7 +202,7 @@ subtest 'wait_for_callback with json serdes' => sub {
 };
 
 subtest 'wait_for_callback with a long name' => sub {
-    my $mock = DurableServiceMock->new;
+    my $mock = AWS::Lambda::DurableExecution::Test::MemoryService->new;
     $mock->start({});
     my $name = 'a' x 250;
     my $handler = durable_execution(sub {
@@ -221,7 +219,7 @@ subtest 'wait_for_callback with a long name' => sub {
 };
 
 subtest 'callback timeouts can be zero' => sub {
-    my $mock = DurableServiceMock->new;
+    my $mock = AWS::Lambda::DurableExecution::Test::MemoryService->new;
     $mock->start({});
     my $handler = durable_execution(sub {
         my ($event, $ctx) = @_;
@@ -234,7 +232,7 @@ subtest 'callback timeouts can be zero' => sub {
 };
 
 subtest 'cancelled invoke' => sub {
-    my $mock = DurableServiceMock->new;
+    my $mock = AWS::Lambda::DurableExecution::Test::MemoryService->new;
     $mock->start({});
     my $handler = durable_execution(sub {
         my ($event, $ctx) = @_;
@@ -250,7 +248,7 @@ subtest 'cancelled invoke' => sub {
 };
 
 subtest 'invoke failure' => sub {
-    my $mock = DurableServiceMock->new;
+    my $mock = AWS::Lambda::DurableExecution::Test::MemoryService->new;
     $mock->start({});
     my $handler = durable_execution(sub {
         my ($event, $ctx) = @_;
@@ -267,7 +265,7 @@ subtest 'invoke failure' => sub {
 };
 
 subtest 'run_in_child_context' => sub {
-    my $mock = DurableServiceMock->new;
+    my $mock = AWS::Lambda::DurableExecution::Test::MemoryService->new;
     $mock->start({});
     my $count = 0;
     my $handler = durable_execution(sub {
@@ -305,7 +303,7 @@ subtest 'run_in_child_context' => sub {
 };
 
 subtest 'child context failure' => sub {
-    my $mock = DurableServiceMock->new;
+    my $mock = AWS::Lambda::DurableExecution::Test::MemoryService->new;
     $mock->start({});
     my $caught;
     my $handler = durable_execution(sub {
@@ -325,7 +323,7 @@ subtest 'child context failure' => sub {
 };
 
 subtest 'large child result is replayed' => sub {
-    my $mock = DurableServiceMock->new;
+    my $mock = AWS::Lambda::DurableExecution::Test::MemoryService->new;
     $mock->start({});
     local $AWS::Lambda::DurableExecution::Context::CHECKPOINT_SIZE_LIMIT = 50;
     my $count = 0;
@@ -347,7 +345,7 @@ subtest 'large child result is replayed' => sub {
 };
 
 subtest 'wait_for_condition' => sub {
-    my $mock = DurableServiceMock->new;
+    my $mock = AWS::Lambda::DurableExecution::Test::MemoryService->new;
     $mock->start({});
     my @seen;
     my $handler = durable_execution(sub {
@@ -374,7 +372,7 @@ subtest 'wait_for_condition' => sub {
 };
 
 subtest 'non-deterministic' => sub {
-    my $mock = DurableServiceMock->new;
+    my $mock = AWS::Lambda::DurableExecution::Test::MemoryService->new;
     $mock->start({});
     my $name = 'first';
     my $handler = durable_execution(sub {
@@ -393,7 +391,7 @@ subtest 'non-deterministic' => sub {
 };
 
 subtest 'retryable checkpoint error' => sub {
-    my $mock = DurableServiceMock->new;
+    my $mock = AWS::Lambda::DurableExecution::Test::MemoryService->new;
     $mock->start({});
     my $handler = durable_execution(sub {
         my ($event, $ctx) = @_;
@@ -401,13 +399,13 @@ subtest 'retryable checkpoint error' => sub {
         return 'ok';
     }, client => $mock);
     no warnings 'redefine';
-    local *DurableServiceMock::checkpoint = sub {
+    local *AWS::Lambda::DurableExecution::Test::MemoryService::checkpoint = sub {
         AWS::Lambda::DurableExecution::Error::Checkpoint->throw(message => 'throttled', retryable => 1);
     };
     eval { $mock->invoke($handler) };
     isa_ok $@, 'AWS::Lambda::DurableExecution::Error::Checkpoint', 'Lambda retries the invocation';
 
-    local *DurableServiceMock::checkpoint = sub {
+    local *AWS::Lambda::DurableExecution::Test::MemoryService::checkpoint = sub {
         AWS::Lambda::DurableExecution::Error::Checkpoint->throw(message => 'bad request', retryable => 0);
     };
     my $out = $mock->invoke($handler);
@@ -416,7 +414,7 @@ subtest 'retryable checkpoint error' => sub {
 };
 
 subtest 'the workflow catches an error of fetching the new state' => sub {
-    my $mock = DurableServiceMock->new;
+    my $mock = AWS::Lambda::DurableExecution::Test::MemoryService->new;
     $mock->start({});
     my $handler = durable_execution(sub {
         my ($event, $ctx) = @_;
@@ -424,13 +422,13 @@ subtest 'the workflow catches an error of fetching the new state' => sub {
         return $r // 'fallback';
     }, client => $mock);
     no warnings 'redefine';
-    my $orig = \&DurableServiceMock::checkpoint;
-    local *DurableServiceMock::checkpoint = sub {
+    my $orig = \&AWS::Lambda::DurableExecution::Test::MemoryService::checkpoint;
+    local *AWS::Lambda::DurableExecution::Test::MemoryService::checkpoint = sub {
         my $out = $orig->(@_);
         $out->{NewExecutionState}{NextMarker} = '0';
         return $out;
     };
-    local *DurableServiceMock::get_execution_state = sub {
+    local *AWS::Lambda::DurableExecution::Test::MemoryService::get_execution_state = sub {
         AWS::Lambda::DurableExecution::Error::GetExecutionState->throw(message => 'throttled', retryable => 1);
     };
     eval { $mock->invoke($handler) };
@@ -438,7 +436,7 @@ subtest 'the workflow catches an error of fetching the new state' => sub {
 };
 
 subtest 'the workflow catches a checkpoint error' => sub {
-    my $mock = DurableServiceMock->new;
+    my $mock = AWS::Lambda::DurableExecution::Test::MemoryService->new;
     $mock->start({});
     my $handler = durable_execution(sub {
         my ($event, $ctx) = @_;
@@ -446,13 +444,13 @@ subtest 'the workflow catches a checkpoint error' => sub {
         return $r // 'fallback';
     }, client => $mock);
     no warnings 'redefine';
-    local *DurableServiceMock::checkpoint = sub {
+    local *AWS::Lambda::DurableExecution::Test::MemoryService::checkpoint = sub {
         AWS::Lambda::DurableExecution::Error::Checkpoint->throw(message => 'throttled', retryable => 1);
     };
     eval { $mock->invoke($handler) };
     isa_ok $@, 'AWS::Lambda::DurableExecution::Error::Checkpoint', 'Lambda retries the invocation';
 
-    local *DurableServiceMock::checkpoint = sub {
+    local *AWS::Lambda::DurableExecution::Test::MemoryService::checkpoint = sub {
         AWS::Lambda::DurableExecution::Error::Checkpoint->throw(message => 'bad request', retryable => 0);
     };
     my $out = $mock->invoke($handler);

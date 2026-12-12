@@ -11,6 +11,10 @@ use_ok $_ for qw(
     AWS::Lambda::DurableExecution::Retry
     AWS::Lambda::DurableExecution::Serdes
     AWS::Lambda::DurableExecution::State
+    AWS::Lambda::DurableExecution::Test::LocalRunner
+    AWS::Lambda::DurableExecution::Test::MemoryService
+    AWS::Lambda::DurableExecution::Test::Operation
+    AWS::Lambda::DurableExecution::Test::Result
 );
 
 done_testing;

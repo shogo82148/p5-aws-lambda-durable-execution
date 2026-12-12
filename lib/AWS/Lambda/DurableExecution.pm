@@ -23,6 +23,10 @@ our $RESPONSE_SIZE_LIMIT = 6 * 1024 * 1024 - 50;
 my $JSON = JSON::XS->new->allow_nonref->canonical;
 my $client_cache;
 
+# The client that overrides the default client.
+# AWS::Lambda::DurableExecution::Test::LocalRunner sets it with local.
+our $CLIENT;
+
 sub _default_client {
     require AWS::Lambda::DurableExecution::Client;
     return $client_cache //= AWS::Lambda::DurableExecution::Client->new;
@@ -48,7 +52,7 @@ sub run {
         );
     }
 
-    my $client = $opts{client} // _default_client();
+    my $client = $opts{client} // $CLIENT // _default_client();
     my $state = AWS::Lambda::DurableExecution::State->new(
         durable_execution_arn => $payload->{DurableExecutionArn},
         checkpoint_token      => $payload->{CheckpointToken},
@@ -258,6 +262,29 @@ A different version of this module may assign different operation IDs or record 
 so don't update it while executions of the function are running.
 Publish a new version of the function instead.
 
+=head2 Testing
+
+L<AWS::Lambda::DurableExecution::Test::LocalRunner> runs the handler in the test process, without AWS.
+It keeps the checkpoints in memory, replays the handler like the service does, and skips the waits.
+
+    use Test::More;
+    use AWS::Lambda::DurableExecution::Test::LocalRunner;
+    require './handler.pl';
+
+    my $runner = AWS::Lambda::DurableExecution::Test::LocalRunner->new(handler => \&handle);
+    my $result = $runner->run({ items => ['apple'] });
+    is $result->status, 'PENDING'; # waits for the approval
+
+    $runner->send_callback_success(
+        callback_id => $runner->open_callback('approval')->callback_id,
+        result      => '"approved"',
+    );
+    $result = $runner->run;
+    is $result->status, 'SUCCEEDED';
+    is $result->operation('create-order')->status, 'SUCCEEDED';
+
+    done_testing;
+
 =head1 FUNCTIONS
 
 =head2 durable_execution(\&workflow, %options)
@@ -269,6 +296,7 @@ Returns a Lambda handler. The following options are available.
 =item client
 
 A client of the durable execution APIs. The default is L<AWS::Lambda::DurableExecution::Client>.
+L<AWS::Lambda::DurableExecution::Test::LocalRunner> can't replace the client given by this option.
 
 =back
 

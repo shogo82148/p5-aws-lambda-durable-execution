@@ -1,0 +1,192 @@
+package AWS::Lambda::DurableExecution::Test::Result;
+use 5.026000;
+use utf8;
+use strict;
+use warnings;
+use Carp qw(croak);
+use JSON::XS ();
+use AWS::Lambda::DurableExecution::Error;
+use AWS::Lambda::DurableExecution::Test::Operation;
+
+my $JSON = JSON::XS->new->allow_nonref->canonical;
+
+my %CONDITION_KEY = (
+    type      => 'Type',
+    sub_type  => 'SubType',
+    name      => 'Name',
+    status    => 'Status',
+    parent_id => 'ParentId',
+);
+
+# new(output => \%handler_output, operations => \@raw_operations, ...)
+sub new {
+    my ($class, %args) = @_;
+    return bless {
+        output      => $args{output},
+        operations  => $args{operations} // [],
+        completed   => $args{completed},
+        invocations => $args{invocations} // 0,
+        cap_reached => $args{cap_reached} ? 1 : 0,
+    }, $class;
+}
+
+sub status      { $_[0]->{output}{Status} }
+sub output      { $_[0]->{output} }
+sub invocations { $_[0]->{invocations} }
+sub cap_reached { $_[0]->{cap_reached} }
+
+sub raw_result {
+    my $self = shift;
+    return undef unless ($self->status // '') eq 'SUCCEEDED';
+    my $result = $self->{output}{Result};
+    # a large result is checkpointed on the execution instead of the response.
+    if ((!defined $result || $result eq '') && $self->{completed}) {
+        $result = $self->{completed}{Result};
+    }
+    return $result;
+}
+
+sub result {
+    my $self = shift;
+    my $raw = $self->raw_result;
+    return undef if !defined $raw || $raw eq '';
+    return $JSON->decode($raw);
+}
+
+sub error {
+    my $self = shift;
+    return undef unless ($self->status // '') eq 'FAILED';
+    my $error = $self->{output}{Error};
+    if (!defined $error && $self->{completed}) {
+        $error = $self->{completed}{Error};
+    }
+    return AWS::Lambda::DurableExecution::Error->from_error_object($error // {});
+}
+
+sub _wrap {
+    my ($self, @raw) = @_;
+    return map {
+        AWS::Lambda::DurableExecution::Test::Operation->new(raw => $_, snapshot => $self->{operations})
+    } @raw;
+}
+
+sub operations {
+    my ($self, %cond) = @_;
+    for my $key (keys %cond) {
+        croak "unknown condition: $key" unless $CONDITION_KEY{$key};
+    }
+    my @ops = grep {
+        my $op = $_;
+        !grep {
+            my $value = $op->{ $CONDITION_KEY{$_} };
+            defined $cond{$_} ? (!defined $value || $value ne $cond{$_}) : defined $value;
+        } keys %cond;
+    } @{ $self->{operations} };
+    return $self->_wrap(@ops);
+}
+
+sub operation {
+    my ($self, $name, $index) = @_;
+    croak 'operation: name is required' unless defined $name;
+    my @ops = grep { ($_->{Name} // '') eq $name } @{ $self->{operations} };
+    if (!defined $index) {
+        croak "operation: there are " . scalar(@ops) . " operations named '$name'. specify the index" if @ops > 1;
+        $index = 0;
+    }
+    return undef unless $ops[$index];
+    return ($self->_wrap($ops[$index]))[0];
+}
+
+sub operation_by_index {
+    my ($self, $index) = @_;
+    my $op = $self->{operations}[$index] or return undef;
+    return ($self->_wrap($op))[0];
+}
+
+sub operation_by_id {
+    my ($self, $id) = @_;
+    my ($op) = grep { $_->{Id} eq $id } @{ $self->{operations} };
+    return undef unless $op;
+    return ($self->_wrap($op))[0];
+}
+
+1;
+__END__
+
+=encoding utf-8
+
+=head1 NAME
+
+AWS::Lambda::DurableExecution::Test::Result - The result of a durable execution under test.
+
+=head1 SYNOPSIS
+
+    my $result = $runner->run({ user_id => 1 });
+    is $result->status, 'SUCCEEDED';
+    is_deeply $result->result, { name => 'perl' };
+    is $result->operation('fetch-user')->status, 'SUCCEEDED';
+
+=head1 DESCRIPTION
+
+L<AWS::Lambda::DurableExecution::Test::LocalRunner> returns this object.
+It is a snapshot of the execution at the end of the run.
+
+=head1 METHODS
+
+=head2 status
+
+C<SUCCEEDED>, C<FAILED> or C<PENDING>.
+C<PENDING> means that the execution waits for a callback or a chained invoke,
+or that the runner reached C<max_invocations> (see L</cap_reached>).
+
+=head2 result
+
+Returns the value that the workflow returned, decoded from JSON.
+It is C<undef> unless the execution succeeded.
+
+=head2 raw_result
+
+Returns the result in JSON.
+
+=head2 error
+
+Returns the error of the failed execution as an L<AWS::Lambda::DurableExecution::Error>.
+C<error_type> is the type of the original error, and C<message> is its message.
+It is C<undef> unless the execution failed.
+
+=head2 cap_reached
+
+Returns true if the runner stopped because it reached C<max_invocations>.
+
+=head2 invocations
+
+The number of the invocations of the handler since the execution started.
+
+=head2 operations(%conditions)
+
+Returns the operations as L<AWS::Lambda::DurableExecution::Test::Operation>, in the order they were started.
+It includes the operations in child contexts.
+The conditions C<type>, C<sub_type>, C<name>, C<status> and C<parent_id> filter the operations.
+Pass C<< parent_id => undef >> to get the top-level operations.
+
+    my @failed = $result->operations(type => 'STEP', status => 'FAILED');
+
+=head2 operation($name [, $index])
+
+Returns the operation named C<$name>, or C<undef>.
+It dies if more than one operation has the name and C<$index> is not given.
+C<$index> selects one of them, from 0.
+
+=head2 operation_by_index($index)
+
+Returns the C<$index>-th operation, from 0.
+
+=head2 operation_by_id($id)
+
+Returns the operation that has the ID.
+
+=head2 output
+
+Returns the raw output of the last invocation of the handler.
+
+=cut
