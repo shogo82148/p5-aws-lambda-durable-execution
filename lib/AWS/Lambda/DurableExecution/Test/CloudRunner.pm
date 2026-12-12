@@ -12,6 +12,10 @@ use AWS::Lambda::DurableExecution::Test::Operation;
 
 my $JSON = JSON::XS->new->allow_nonref->canonical;
 
+# the execution never changes after these statuses.
+# the others, such as RUNNING, PAUSING and PAUSED, may change.
+my %TERMINAL = map { $_ => 1 } qw(SUCCEEDED FAILED TIMED_OUT STOPPED);
+
 sub new {
     my ($class, %args) = @_;
     my $function_name = $args{function_name};
@@ -91,7 +95,7 @@ sub _build_result {
     my ($self, $execution) = @_;
     my $events = $self->_events;
     my $status = $execution->{Status} // '';
-    $status = 'PENDING' if $status eq 'RUNNING';
+    $status = 'PENDING' unless $TERMINAL{$status};
     my %output = (Status => $status);
     $output{Result} = $execution->{Result} if $status eq 'SUCCEEDED' && defined $execution->{Result};
     $output{Error} = $execution->{Error} if defined $execution->{Error};
@@ -100,11 +104,17 @@ sub _build_result {
     my %completed;
     for my $event (@$events) {
         my $type = $event->{EventType} // '';
+        my ($key, $value);
         if ($type eq 'ExecutionSucceeded') {
-            $completed{Result} = (($event->{ExecutionSucceededDetails} || {})->{Result} || {})->{Payload};
+            ($key, $value) = (Result => ($event->{ExecutionSucceededDetails} || {})->{Result});
         } elsif ($type =~ /\AExecution(Failed|TimedOut|Stopped)\z/) {
-            $completed{Error} = (($event->{"${type}Details"} || {})->{Error} || {})->{Payload};
+            ($key, $value) = (Error => ($event->{"${type}Details"} || {})->{Error});
+        } else {
+            next;
         }
+        $completed{$key} = ($value || {})->{Payload};
+        # the history truncates a large payload.
+        $completed{_truncated}{$key} = 1 if ($value || {})->{Truncated};
     }
 
     return AWS::Lambda::DurableExecution::Test::Result->new(
@@ -140,7 +150,7 @@ sub wait_for_result {
     my $arn = $self->_arn('wait_for_result');
     my ($execution) = $self->_poll('wait_for_result', $args{timeout}, sub {
         my $execution = $self->{client}->get_durable_execution(durable_execution_arn => $arn);
-        return ($execution->{Status} // 'RUNNING') eq 'RUNNING' ? () : ($execution);
+        return $TERMINAL{ $execution->{Status} // '' } ? ($execution) : ();
     });
     return $self->_build_result($execution);
 }
@@ -290,11 +300,15 @@ Starts the execution, and waits for the result.
 
 Waits until the execution completes, and returns an L<AWS::Lambda::DurableExecution::Test::Result>.
 C<status> is C<SUCCEEDED>, C<FAILED>, C<TIMED_OUT> or C<STOPPED>.
+A paused execution is not complete: it waits until the execution is resumed and completes.
 It dies if the execution doesn't complete in C<timeout> seconds.
 
 =head2 result
 
-Returns the current state of the execution. C<status> is C<PENDING> while the execution is running.
+Returns the current state of the execution. C<status> is C<PENDING> while the execution is running or paused.
+
+The history truncates large payloads. C<result> and C<error> of the result and the operations die
+if the payload is truncated; C<raw_result> and C<raw_error> return the truncated payload.
 
 =head2 wait_for_callback($name, %options)
 

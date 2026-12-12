@@ -48,37 +48,51 @@ sub events {
 
 sub raw_result {
     my $self = shift;
+    return ($self->_raw_result)[0];
+}
+
+# returns the result, and whether it is truncated.
+sub _raw_result {
+    my $self = shift;
     return undef unless ($self->status // '') eq 'SUCCEEDED';
     my $result = $self->{output}{Result};
     # a large result is checkpointed on the execution instead of the response.
     if ((!defined $result || $result eq '') && $self->{completed}) {
-        $result = $self->{completed}{Result};
+        return ($self->{completed}{Result}, ($self->{completed}{_truncated} || {})->{Result});
     }
     return $result;
 }
 
 sub result {
     my $self = shift;
-    my $raw = $self->raw_result;
+    my ($raw, $truncated) = $self->_raw_result;
+    croak 'the result of the execution is truncated in the history' if $truncated;
     return undef if !defined $raw || $raw eq '';
     return $JSON->decode($raw);
 }
 
 sub raw_error {
     my $self = shift;
+    return ($self->_raw_error)[0];
+}
+
+# returns the error, and whether it is truncated.
+sub _raw_error {
+    my $self = shift;
     my $status = $self->status // '';
     return undef if $status eq 'SUCCEEDED' || $status eq 'PENDING' || $status eq '';
     my $error = $self->{output}{Error};
     # a large error is checkpointed on the execution instead of the response.
     if (!defined $error && $self->{completed}) {
-        $error = $self->{completed}{Error};
+        return ($self->{completed}{Error} // {}, ($self->{completed}{_truncated} || {})->{Error});
     }
     return $error // {};
 }
 
 sub error {
     my $self = shift;
-    my $error = $self->raw_error;
+    my ($error, $truncated) = $self->_raw_error;
+    croak 'the error of the execution is truncated in the history' if $truncated;
     return undef unless defined $error;
     return AWS::Lambda::DurableExecution::Error->from_error_object($error);
 }

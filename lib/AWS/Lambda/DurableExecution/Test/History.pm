@@ -24,6 +24,8 @@ my %STATUS = (
     Cancelled => 'CANCELLED',
 );
 
+my %TERMINAL = map { $_ => 1 } qw(SUCCEEDED FAILED TIMED_OUT STOPPED CANCELLED);
+
 my %DETAILS_KEY = (
     STEP           => 'StepDetails',
     CONTEXT        => 'ContextDetails',
@@ -58,6 +60,10 @@ sub operations_from_events {
         if (!$op) {
             $op = $by_id{$id} = { Id => $id };
             push @order, $id;
+        } elsif ($status eq 'STARTED' && $TERMINAL{ $op->{Status} // '' }) {
+            # the operation was lost, and it starts again.
+            # the retries of a step start from PENDING, and they keep the details.
+            %$op = (Id => $id);
         }
         for my $key (qw(Name ParentId SubType)) {
             $op->{$key} = $event->{$key} if defined $event->{$key};
@@ -94,12 +100,15 @@ sub operations_from_events {
             next;
         }
 
-        if ($status eq 'SUCCEEDED') {
-            my $result = ($details->{Result} || {})->{Payload};
-            $op_details->{Result} = $result if defined $result;
-        } else {
-            my $error = ($details->{Error} || {})->{Payload};
-            $op_details->{Error} = $error if defined $error;
+        my $key = $status eq 'SUCCEEDED' ? 'Result' : 'Error';
+        my $value = $details->{$key} || {};
+        $op_details->{$key} = $value->{Payload} if defined $value->{Payload};
+        # the history truncates a large payload.
+        if ($value->{Truncated}) {
+            $op->{_truncated}{$key} = 1;
+        } elsif ($op->{_truncated}) {
+            delete $op->{_truncated}{$key};
+            delete $op->{_truncated} unless %{ $op->{_truncated} };
         }
         $op->{EndTimestamp} = $timestamp;
 

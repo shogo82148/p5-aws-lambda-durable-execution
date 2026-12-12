@@ -129,6 +129,52 @@ subtest 'reset_checkpoint_to_started' => sub {
     is $result->operation('charge')->status, 'FAILED';
 };
 
+subtest 'invoked functions retry failed invocations' => sub {
+    my $runner = $RUNNER->new(max_invocations => 2, handler => durable_execution(sub {
+        my ($event, $ctx) = @_;
+        return 'root:' . $ctx->invoke('child', {}, { name => 'call' });
+    }));
+    $runner->register_durable_function(child => durable_execution(sub {
+        my ($event, $ctx) = @_;
+        return 'child:' . $ctx->wait_for_callback('approval', sub {});
+    }));
+    my $result = $runner->run({});
+    is $result->status, 'PENDING';
+    my $child = $runner->invoked_runner('call');
+    $child->send_callback_success(callback_id => $child->open_callback('approval')->callback_id, result => 'ok');
+
+    # the failures use up max_invocations of the child.
+    $child->fail_checkpoints(2, retryable => 1);
+    is $runner->run->status, 'PENDING';
+
+    $result = $runner->run;
+    is $result->status, 'SUCCEEDED', 'the child is invoked again';
+    is $result->result, 'root:child:ok';
+};
+
+subtest 'history events of a lost operation' => sub {
+    my $runner = $RUNNER->new(handler => durable_execution(sub {
+        my ($event, $ctx) = @_;
+        my $r = $ctx->step('charge', sub { 'charged' }, { semantics => 'at-most-once', retry_strategy => retry_none });
+        $ctx->wait('pause', 10);
+        return $r;
+    }));
+    my $result = $runner->invoke({});
+    is $result->operation('charge')->status, 'SUCCEEDED';
+    $runner->lose_checkpoint('charge');
+    $runner->advance_time;
+    $runner->revoke_token_after(1); # the invocation ends after the step starts again.
+    $result = $runner->invoke;
+    my $charge = $result->operation('charge');
+    is $charge->status, 'STARTED';
+
+    my ($from_events) = grep { $_->{Id} eq $charge->id } operations_from_events($result->events);
+    is $from_events->{Status}, 'STARTED';
+    is $from_events->{StartTimestamp}, $charge->raw->{StartTimestamp}, 'the start of the new operation';
+    ok !exists $from_events->{EndTimestamp}, 'the end of the lost operation is cleared';
+    ok !exists $from_events->{StepDetails}{Result}, 'the result of the lost operation is cleared';
+};
+
 subtest 'history events' => sub {
     my $runner = $RUNNER->new(start_time => 1800000000, handler => durable_execution(sub {
         my ($event, $ctx) = @_;

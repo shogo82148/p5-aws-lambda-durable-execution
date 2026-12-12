@@ -452,7 +452,8 @@ sub _continue_invoked {
         # the test may have changed a function that the invoked function invoked.
         # continuing it may complete a chained invoke of the invoked function.
         $runner->_continue_invoked;
-        next unless $runner->service->has_updates || $runner->_reply_callbacks;
+        # an invocation that failed with a retryable error is retried, as Lambda does.
+        next unless $runner->{invocation_failed} || $runner->service->has_updates || $runner->_reply_callbacks;
         my @completion = _invoke_completion($runner->run);
         $service->complete_invoke($op->{Id}, @completion) if @completion;
         $count++;

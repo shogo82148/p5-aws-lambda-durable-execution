@@ -3,6 +3,7 @@ use 5.026000;
 use utf8;
 use strict;
 use warnings;
+use Carp qw(croak);
 use Storable qw(dclone);
 use AWS::Lambda::DurableExecution::Error;
 use AWS::Lambda::DurableExecution::Serdes;
@@ -68,8 +69,17 @@ sub _details {
 
 sub raw_result { $_[0]->_details->{Result} }
 
+# the history of the cloud truncates a large payload.
+sub _check_truncated {
+    my ($self, $key) = @_;
+    return unless ($self->{raw}{_truncated} || {})->{$key};
+    my $name = $self->name // $self->id;
+    croak lc($key) . " of the operation '$name' is truncated in the history";
+}
+
 sub result {
     my ($self, %args) = @_;
+    $self->_check_truncated('Result');
     my $raw = $self->raw_result;
     return undef unless defined $raw;
     my $serdes = $SERDES->coerce($args{serdes}, $SERDES->json);
@@ -78,6 +88,7 @@ sub result {
 
 sub error {
     my $self = shift;
+    $self->_check_truncated('Error');
     my $error = $self->_details->{Error};
     return undef unless defined $error;
     return AWS::Lambda::DurableExecution::Error->from_error_object($error);

@@ -23,6 +23,12 @@ my %FUNCTIONS = (
         my $approval = $ctx->wait_for_callback('approval', sub {}, { timeout => 3600 });
         return { order => $order, approval => $approval };
     }),
+    'big:live' => durable_execution(sub {
+        my ($event, $ctx) = @_;
+        my $big = $ctx->step('big', sub { 'x' x 200 });
+        $ctx->step('small', sub { 'ok' });
+        return $big;
+    }),
     'broken:live' => durable_execution(sub {
         my ($event, $ctx) = @_;
         $ctx->step('broken', sub { die "broken\n" }, { retry_strategy => retry_none });
@@ -32,6 +38,21 @@ my %FUNCTIONS = (
 # A fake Lambda API. It runs the functions with LocalRunner.
 # An execution runs when GetDurableExecution is called, and the call returns RUNNING once,
 # so that the runner polls.
+# the history truncates the payloads larger than this.
+my $MAX_PAYLOAD = 100;
+
+sub truncate_payloads {
+    my $data = shift;
+    if (ref $data eq 'HASH') {
+        if (defined $data->{Payload} && !ref $data->{Payload} && length $data->{Payload} > $MAX_PAYLOAD) {
+            return { Payload => substr($data->{Payload}, 0, $MAX_PAYLOAD), Truncated => JSON::XS::true };
+        }
+        return { map { $_ => truncate_payloads($data->{$_}) } keys %$data };
+    }
+    return [ map { truncate_payloads($_) } @$data ] if ref $data eq 'ARRAY';
+    return $data;
+}
+
 sub fake_lambda {
     my %executions;
     my $seq = 0;
@@ -56,13 +77,16 @@ sub fake_lambda {
                 unless $handler || $name eq 'not-durable:live';
             return [202, [], ['']] unless $handler;
             return $respond->(400, { message => 'async only' }) unless ($env->{HTTP_X_AMZ_INVOCATION_TYPE} // '') eq 'Event';
+            return $respond->(403, { message => 'x-amz-invocation-type is not signed' })
+                unless ($env->{HTTP_AUTHORIZATION} // '') =~ /SignedHeaders=[^,]*\bx-amz-invocation-type\b/;
             $seq++;
             my $execution_name = $env->{HTTP_X_AMZ_DURABLE_EXECUTION_NAME} // "exec-$seq";
             my $arn = "arn:aws:lambda:us-east-1:123456789012:function:$name/durable-execution/$execution_name/id-$seq";
             if (!$executions{$arn}) {
                 my $runner = AWS::Lambda::DurableExecution::Test::LocalRunner->new(handler => $handler, arn => $arn);
                 $runner->start(decode_json($body));
-                $executions{$arn} = { runner => $runner, polled => 0 };
+                # the executions named paused-* are paused twice after the first invocation.
+                $executions{$arn} = { runner => $runner, polled => 0, paused => ($execution_name =~ /\Apaused/ ? 2 : 0) };
             }
             return [202, ['X-Amz-Durable-Execution-Arn' => $arn], ['']];
         }
@@ -70,7 +94,7 @@ sub fake_lambda {
         if ($env->{REQUEST_METHOD} eq 'GET' && $path =~ m{\A/2025-12-01/durable-executions/(.+)/history\z}) {
             my $execution = $executions{$1} or return $respond->(404, { message => 'not found' });
             return $respond->(400, { message => 'IncludeExecutionData' }) unless ($query{IncludeExecutionData} // '') eq 'true';
-            my $events = $execution->{runner}->service->events;
+            my $events = truncate_payloads($execution->{runner}->service->events);
             my $marker = $query{Marker} // 0;
             my $size = 4; # small pages
             my @page = grep { defined } @$events[$marker .. $marker + $size - 1];
@@ -87,12 +111,17 @@ sub fake_lambda {
                 $execution->{result} = $runner->run;
                 return $respond->(200, { DurableExecutionArn => $1, Status => 'RUNNING' });
             }
+            if ($execution->{paused}) {
+                $execution->{paused}--;
+                return $respond->(200, { DurableExecutionArn => $1, Status => 'PAUSED' });
+            }
             my $result = $execution->{result};
             my $status = $result->status eq 'PENDING' ? 'RUNNING' : $result->status;
             return $respond->(200, {
                 DurableExecutionArn => $1,
                 Status              => $status,
-                ($status eq 'SUCCEEDED' ? (Result => $result->raw_result) : ()),
+                # the response omits a large result. it is in the history.
+                ($status eq 'SUCCEEDED' && length $result->raw_result <= $MAX_PAYLOAD ? (Result => $result->raw_result) : ()),
                 ($status eq 'FAILED' ? (Error => $result->raw_error) : ()),
             });
         }
@@ -222,6 +251,29 @@ subtest 'failed workflow' => sub {
     like $result->error->message, qr/broken/;
     is $result->operation('broken')->status, 'FAILED';
     is $result->operation('broken')->error->message, 'broken';
+};
+
+subtest 'paused execution' => sub {
+    my $runner = cloud_runner(function_name => 'broken:live');
+    $runner->start({}, execution_name => 'paused-1');
+    is $runner->result->status, 'PENDING', 'running';
+    is $runner->result->status, 'PENDING', 'paused';
+    my $result = $runner->wait_for_result;
+    is $result->status, 'FAILED', 'waits until the execution is resumed and completes';
+};
+
+subtest 'truncated payloads' => sub {
+    my $runner = cloud_runner(function_name => 'big:live');
+    my $result = $runner->run({});
+    is $result->status, 'SUCCEEDED';
+    is length $result->raw_result, $MAX_PAYLOAD, 'the truncated payload in the history';
+    eval { $result->result };
+    like $@, qr/the result of the execution is truncated in the history/;
+    my $big = $result->operation('big');
+    is length $big->raw_result, $MAX_PAYLOAD;
+    eval { $big->result };
+    like $@, qr/result of the operation 'big' is truncated in the history/;
+    is $result->operation('small')->result, 'ok', 'the other payloads are complete';
 };
 
 subtest 'timeout' => sub {

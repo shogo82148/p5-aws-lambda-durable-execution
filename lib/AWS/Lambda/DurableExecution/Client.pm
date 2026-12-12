@@ -247,10 +247,9 @@ sub _request {
             query        => $query,
             content      => $content,
             content_type => $args{content_type} // 'application/json',
+            headers      => $args{headers},
         );
         delete $headers->{host}; # HTTP::Tiny sets the Host header by itself.
-        # the headers that are not signed.
-        %$headers = (%$headers, %{ $args{headers} // {} });
         $resp = $self->{http}->request($method, $url, {
             headers => $headers,
             (length $content ? (content => $content) : ()),
@@ -350,6 +349,9 @@ sub _sign {
     );
     $headers{'content-type'} = $args{content_type} if length $args{content};
     $headers{'x-amz-security-token'} = $session_token if defined $session_token && $session_token ne '';
+    # sign the extra headers too. send them in the canonical form, so that they match the signature.
+    my $extra = $args{headers} // {};
+    $headers{ lc $_ } = _trim($extra->{$_}) for keys %$extra;
 
     my @signed = sort keys %headers;
     my $canonical_headers = join '', map { "$_:" . _trim($headers{$_}) . "\n" } @signed;

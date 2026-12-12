@@ -33,6 +33,33 @@ subtest 'signature v4 test suite: get-vanilla' => sub {
         . 'Signature=5fa00fa31553b73ebf1942676e86291e8372ff2a2260956d9b8aae1d763fbf31';
 };
 
+subtest 'signature v4 test suite: get-header-value-trim' => sub {
+    # the extra headers are signed, and sent in the canonical form.
+    my $client = AWS::Lambda::DurableExecution::Client->new(
+        region      => 'us-east-1',
+        service     => 'service',
+        endpoint    => 'https://example.amazonaws.com',
+        credentials => {
+            access_key_id     => 'AKIDEXAMPLE',
+            secret_access_key => 'wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY',
+        },
+    );
+    my $headers = $client->_sign(
+        method  => 'GET',
+        path    => '/',
+        query   => '',
+        content => '',
+        headers => { 'My-Header1' => ' value1', 'My-Header2' => ' "a   b   c"' },
+        now     => 1440938160, # 20150830T123600Z
+    );
+    is $headers->{authorization},
+        'AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20150830/us-east-1/service/aws4_request, '
+        . 'SignedHeaders=host;my-header1;my-header2;x-amz-date, '
+        . 'Signature=acc3ed3afb60bb290fc8d2dd0098b9911fcaa05412b367055dee359757a9c736';
+    is $headers->{'my-header1'}, 'value1';
+    is $headers->{'my-header2'}, '"a b c"';
+};
+
 my $arn = 'arn:aws:lambda:us-east-1:123456789012:function:test:$LATEST/durable-execution/name/id';
 
 my $server = Test::TCP->new(
