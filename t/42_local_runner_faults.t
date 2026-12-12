@@ -3,6 +3,7 @@ use warnings;
 use utf8;
 
 use Test::More;
+use JSON::XS ();
 use AWS::Lambda::DurableExecution;
 use AWS::Lambda::DurableExecution::Retry qw(create_retry_strategy retry_none);
 use AWS::Lambda::DurableExecution::Test::LocalRunner;
@@ -176,7 +177,7 @@ subtest 'history events of a lost operation' => sub {
 };
 
 subtest 'history events' => sub {
-    my $runner = $RUNNER->new(start_time => 1800000000, handler => durable_execution(sub {
+    my $runner = $RUNNER->new(start_time => 1800000000, execution_timeout => 900, handler => durable_execution(sub {
         my ($event, $ctx) = @_;
         my $a = $ctx->step('flaky', sub {
             die "temporary\n" if $_[0]->attempt < 2;
@@ -204,7 +205,12 @@ subtest 'history events' => sub {
     is_deeply [ map { $_->{EventId} } $result->events ], [ 1 .. scalar @types ];
 
     my @events = $result->events;
-    is_deeply $events[0]{ExecutionStartedDetails}{Input}, { Payload => '{"x":1}' };
+    is_deeply $events[0]{ExecutionStartedDetails}, {
+        Input            => { Payload => '{"x":1}', Truncated => JSON::XS::false },
+        ExecutionTimeout => 900,
+    };
+    is $events[0]{Id}, 'exec-id';
+    is $events[0]{Name}, 'exec-name', 'the name of the execution, the same as the service';
     is $events[0]{EventTimestamp}, 1800000000;
     my ($failed) = $result->events('StepFailed');
     is $failed->{Name}, 'flaky';
@@ -217,9 +223,14 @@ subtest 'history events' => sub {
     ok $callback->{CallbackStartedDetails}{CallbackId};
     is $callback->{ParentId}, $result->operation('approval')->id;
     my ($invoke) = $result->events('ChainedInvokeStarted');
-    is_deeply $invoke->{ChainedInvokeStartedDetails}, { FunctionName => 'pricing', Input => { Payload => '{"item":"apple"}' } };
+    is_deeply $invoke->{ChainedInvokeStartedDetails}, {
+        FunctionName => 'pricing',
+        Input        => { Payload => '{"item":"apple"}', Truncated => JSON::XS::false },
+    };
     my ($succeeded) = $result->events('ExecutionSucceeded');
     is $succeeded->{ExecutionSucceededDetails}{Result}{Payload}, $result->raw_result;
+    ok !$succeeded->{ExecutionSucceededDetails}{Result}{Truncated}, 'the service always tells whether the payload is truncated';
+    is $succeeded->{Name}, 'exec-name';
     is scalar($result->events('InvocationCompleted')), $result->invocations;
 
     # the operations built from the events are the same as the operations of the service.

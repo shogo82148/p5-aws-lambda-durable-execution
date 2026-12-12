@@ -34,6 +34,7 @@ sub new {
         service_args      => {
             (defined $args{arn} ? (arn => $args{arn}) : ()),
             (defined $args{start_time} ? (start_time => $args{start_time}) : ()),
+            (defined $args{execution_timeout} ? (execution_timeout => $args{execution_timeout}) : ()),
         },
         # shared with the runners of the invoked durable functions.
         functions         => $args{_functions} // {},
@@ -169,7 +170,7 @@ sub wait_for_callback {
     croak "wait_for_callback: the execution is already completed" if $self->_is_completed;
     my $result = $self->run;
     $callback = $self->open_callback($name);
-    croak "wait_for_callback: the execution doesn't wait for the callback named '$name' (status: " . $result->status . ')'
+    croak "wait_for_callback: the execution doesn't wait for the callback named '$name' (" . $result->_status_summary . ')'
         unless $callback;
     return $callback;
 }
@@ -572,6 +573,12 @@ The second argument of the handler.
 =item arn
 
 The ARN of the durable execution.
+
+=item execution_timeout
+
+The C<ExecutionTimeout> of the durable configuration, in seconds.
+It is recorded in the C<ExecutionStarted> event, the same as the service.
+The runner doesn't time out the execution.
 
 =item start_time
 
