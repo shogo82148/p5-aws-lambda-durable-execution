@@ -98,6 +98,8 @@ It keeps the checkpoints in memory, replays the handler like the service does, a
 
     done_testing;
 
+[AWS::Lambda::DurableExecution::Test::CloudRunner](https://metacpan.org/pod/AWS%3A%3ALambda%3A%3ADurableExecution%3A%3ATest%3A%3ACloudRunner) runs the same kind of tests against the deployed function.
+
 # FUNCTIONS
 
 ## durable\_execution(\\&workflow, %options)

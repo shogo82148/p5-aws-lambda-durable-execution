@@ -14,6 +14,10 @@ use AWS::Lambda::DurableExecution::Error;
 
 my $JSON = JSON::XS->new->allow_nonref->canonical;
 
+# The callback IDs are unique in the process, as they are unique in the service.
+# The tests that run many executions find the execution by the callback ID.
+my $CALLBACK_SEQ = 0;
+
 # The default start time of executions, in seconds since the epoch.
 my $DEFAULT_START_TIME = 1700000000;
 
@@ -31,6 +35,24 @@ my %DETAILS_KEY = (
     WAIT           => 'WaitDetails',
 );
 
+# the prefixes of the event types of the operations.
+my %EVENT_PREFIX = (
+    STEP           => 'Step',
+    CONTEXT        => 'Context',
+    CALLBACK       => 'Callback',
+    CHAINED_INVOKE => 'ChainedInvoke',
+    WAIT           => 'Wait',
+);
+
+# the suffixes of the event types for the operation status.
+my %EVENT_SUFFIX = (
+    SUCCEEDED => 'Succeeded',
+    FAILED    => 'Failed',
+    TIMED_OUT => 'TimedOut',
+    STOPPED   => 'Stopped',
+    CANCELLED => 'Cancelled',
+);
+
 sub new {
     my ($class, %args) = @_;
     my $self = bless {
@@ -39,7 +61,6 @@ sub new {
         order        => [],
         token_seq    => 0,
         token        => undef,
-        callback_seq => 0,
         calls        => [],
         page_size    => $args{page_size}, # paginate the initial state if set
         updated      => {},
@@ -50,6 +71,13 @@ sub new {
         now          => int(($args{start_time} // $DEFAULT_START_TIME) * 1000),
         # called when a chained invoke starts.
         on_invoke    => $args{on_invoke},
+        # the history events.
+        events       => [],
+        event_seq    => 0,
+        # the faults to inject into the checkpoints.
+        checkpoint_count => 0,
+        revoke_at        => undef,
+        failures         => [],
     }, $class;
     $self->{token} = $self->_next_token;
     return $self;
@@ -62,6 +90,8 @@ sub completed { $_[0]->{completed} }
 
 # the virtual clock in seconds since the epoch.
 sub now { $_[0]->{now} / 1000 }
+
+sub events { $_[0]->{events} }
 
 sub on_invoke {
     my $self = shift;
@@ -96,6 +126,163 @@ sub start {
         StartTimestamp   => $self->{now},
         ExecutionDetails => { InputPayload => $JSON->encode($input // {}) },
     });
+    $self->_record_event('ExecutionStarted', { Id => $self->execution_id }, {
+        Input => { Payload => $self->{operations}{ $self->execution_id }{ExecutionDetails}{InputPayload} },
+    });
+}
+
+#### history events
+
+sub _record_event {
+    my ($self, $event_type, $op, $details) = @_;
+    my %event = (
+        EventId        => ++$self->{event_seq},
+        EventType      => $event_type,
+        EventTimestamp => $self->{now} / 1000,
+    );
+    if ($op) {
+        for my $key (qw(Id Name ParentId SubType)) {
+            $event{$key} = $op->{$key} if defined $op->{$key};
+        }
+    }
+    $event{"${event_type}Details"} = { map { defined $details->{$_} ? ($_ => $details->{$_}) : () } keys %{ $details // {} } };
+    push @{ $self->{events} }, \%event;
+}
+
+sub _payload {
+    my $payload = shift;
+    return defined $payload ? { Payload => $payload } : undef;
+}
+
+# record the event of a checkpointed update.
+sub _record_update {
+    my ($self, $u, $op) = @_;
+    my $type = $u->{Type};
+    my $action = $u->{Action};
+    my $prefix = $EVENT_PREFIX{$type} // return;
+    if ($type eq 'STEP') {
+        my %retry = (CurrentAttempt => ($op->{StepDetails} || {})->{Attempt} // 0);
+        $retry{NextAttemptDelaySeconds} = $u->{StepOptions}{NextAttemptDelaySeconds}
+            if $u->{StepOptions} && defined $u->{StepOptions}{NextAttemptDelaySeconds};
+        if ($action eq 'START') {
+            $self->_record_event('StepStarted', $op, {});
+        } elsif ($action eq 'SUCCEED' || ($action eq 'RETRY' && !defined $u->{Error})) {
+            # a retry without an error carries the state of wait_for_condition.
+            $self->_record_event('StepSucceeded', $op, { Result => _payload($u->{Payload}), RetryDetails => \%retry });
+        } elsif ($action eq 'FAIL' || $action eq 'RETRY') {
+            $self->_record_event('StepFailed', $op, { Error => _payload($u->{Error}), RetryDetails => \%retry });
+        }
+        return;
+    }
+    if ($action eq 'START') {
+        my %details;
+        if ($type eq 'WAIT') {
+            %details = (Duration => $op->{_wait_seconds}, ScheduledEndTimestamp => $op->{_due} / 1000);
+        } elsif ($type eq 'CALLBACK') {
+            my $options = $u->{CallbackOptions} || {};
+            %details = (
+                CallbackId       => $op->{CallbackDetails}{CallbackId},
+                Timeout          => $options->{TimeoutSeconds},
+                HeartbeatTimeout => $options->{HeartbeatTimeoutSeconds},
+            );
+        } elsif ($type eq 'CHAINED_INVOKE') {
+            my $options = $u->{ChainedInvokeOptions} || {};
+            %details = (
+                FunctionName => $options->{FunctionName},
+                TenantId     => $options->{TenantId},
+                Input        => _payload($u->{Payload}),
+            );
+        }
+        $self->_record_event("${prefix}Started", $op, \%details);
+    } elsif ($action eq 'SUCCEED' || $action eq 'FAIL') {
+        $self->_record_completion($op);
+    }
+}
+
+# record the event of a completed operation.
+sub _record_completion {
+    my ($self, $op) = @_;
+    my $prefix = $EVENT_PREFIX{ $op->{Type} } // return;
+    my $suffix = $EVENT_SUFFIX{ $op->{Status} } // return;
+    my $details = $op->{ $DETAILS_KEY{ $op->{Type} } } || {};
+    my %event_details;
+    if ($op->{Type} eq 'WAIT') {
+        %event_details = (Duration => $op->{_wait_seconds});
+    } elsif ($op->{Status} eq 'SUCCEEDED') {
+        %event_details = (Result => _payload($details->{Result}));
+    } else {
+        %event_details = (Error => _payload($details->{Error}));
+    }
+    $self->_record_event("$prefix$suffix", $op, \%event_details);
+}
+
+#### fault injection
+
+# omit the checkpoint token in the response of the $n-th checkpoint from now.
+sub revoke_token_after {
+    my ($self, $n) = @_;
+    croak 'revoke_token_after: n must be a positive integer' unless defined $n && $n =~ /\A[1-9][0-9]*\z/;
+    $self->{revoke_at} = $self->{checkpoint_count} + $n;
+    return;
+}
+
+# fail the next $n checkpoints, after skipping $args{after} checkpoints.
+sub fail_checkpoints {
+    my ($self, $n, %args) = @_;
+    croak 'fail_checkpoints: n must be a positive integer' unless defined $n && $n =~ /\A[1-9][0-9]*\z/;
+    my $after = $args{after} // 0;
+    croak 'fail_checkpoints: after must be a non-negative integer' unless $after =~ /\A[0-9]+\z/;
+    my $from = $self->{checkpoint_count} + $after + 1;
+    push @{ $self->{failures} }, { from => $from, to => $from + $n - 1, retryable => $args{retryable} ? 1 : 0 };
+    return;
+}
+
+sub _inject_failure {
+    my ($self, $count) = @_;
+    my ($failure) = grep { $_->{from} <= $count && $count <= $_->{to} } @{ $self->{failures} };
+    return unless $failure;
+    if ($failure->{retryable}) {
+        AWS::Lambda::DurableExecution::Error::Checkpoint->throw(
+            message     => 'ServiceException: a simulated checkpoint failure',
+            status_code => 500,
+            error_code  => 'ServiceException',
+            retryable   => 1,
+        );
+    }
+    _service_error('InvalidParameterValueException', 'a simulated checkpoint failure');
+}
+
+# remove the operation and its children, as if its checkpoints were lost.
+sub lose_operation {
+    my ($self, $id) = @_;
+    croak "operation $id is not found" unless $self->{operations}{$id};
+    my %remove = ($id => 1);
+    my $changed = 1;
+    while ($changed) {
+        $changed = 0;
+        for my $op ($self->user_operations) {
+            next if $remove{ $op->{Id} } || !defined $op->{ParentId} || !$remove{ $op->{ParentId} };
+            $remove{ $op->{Id} } = 1;
+            $changed = 1;
+        }
+    }
+    delete $self->{operations}{$_} for keys %remove;
+    delete $self->{updated}{$_} for keys %remove;
+    $self->{order} = [ grep { !$remove{$_} } @{ $self->{order} } ];
+    return;
+}
+
+# reset the operation to STARTED, as if its completion was lost.
+sub reset_operation_to_started {
+    my ($self, $id) = @_;
+    my $op = $self->{operations}{$id} or croak "operation $id is not found";
+    $op->{Status} = 'STARTED';
+    delete $op->{EndTimestamp};
+    if (my $details = $op->{ $DETAILS_KEY{ $op->{Type} } // '' }) {
+        delete $details->{$_} for qw(Result Error NextAttemptTimestamp);
+    }
+    delete $op->{_due};
+    return;
 }
 
 sub _put {
@@ -127,12 +314,14 @@ sub find_operations {
 sub checkpoint {
     my ($self, %args) = @_;
     push @{ $self->{calls} }, { method => 'checkpoint', updates => dclone($args{updates}) };
+    my $count = ++$self->{checkpoint_count};
     if ($args{checkpoint_token} ne $self->{token}) {
         AWS::Lambda::DurableExecution::Error::Checkpoint->throw(
             message   => "Invalid checkpoint token: $args{checkpoint_token}",
             retryable => 1,
         );
     }
+    $self->_inject_failure($count);
     # validate the updates like the service does.
     for my $u (@{ $args{updates} }) {
         die "Payload must be a string" if ref $u->{Payload};
@@ -143,14 +332,22 @@ sub checkpoint {
     for my $u (@{ $args{updates} }) {
         my $op = $self->_apply($u);
         next unless $op;
+        $self->_record_update($u, $op);
         if ($u->{Type} eq 'CHAINED_INVOKE' && $u->{Action} eq 'START' && $self->{on_invoke}) {
             # run the invoked function, and report its result in this response.
             my %completion = $self->{on_invoke}->(dclone($op));
-            $self->_complete($op, 'ChainedInvokeDetails', %completion) if %completion;
+            if (%completion) {
+                $self->_complete($op, 'ChainedInvokeDetails', %completion);
+                $self->_record_completion($op);
+            }
         }
         push @changed, _public($op);
     }
     my $revoke = $self->{revoke_token} && $self->{revoke_token}->($args{updates});
+    if (defined $self->{revoke_at} && $count == $self->{revoke_at}) {
+        $self->{revoke_at} = undef;
+        $revoke = 1;
+    }
     my $is_terminal = grep { $_->{Type} eq 'EXECUTION' } @{ $args{updates} };
     $self->{token} = $self->_next_token;
     return {
@@ -269,8 +466,8 @@ sub _apply {
             $op->{_due} = $self->{now} + $op->{_wait_seconds} * 1000;
             $op->{WaitDetails} = { ScheduledEndTimestamp => $op->{_due} };
         } elsif ($type eq 'CALLBACK') {
-            $self->{callback_seq}++;
-            $op->{CallbackDetails} = { CallbackId => "callback$self->{callback_seq}" };
+            $CALLBACK_SEQ++;
+            $op->{CallbackDetails} = { CallbackId => "callback$CALLBACK_SEQ" };
             $op->{_callback_options} = $u->{CallbackOptions};
         } elsif ($type eq 'CHAINED_INVOKE') {
             $op->{ChainedInvokeDetails} = {};
@@ -333,6 +530,7 @@ sub advance {
         if ($op->{Type} eq 'WAIT') {
             $op->{Status} = 'SUCCEEDED';
             $op->{EndTimestamp} = $self->{now};
+            $self->_record_completion($op);
         } else {
             $op->{Status} = 'READY';
         }
@@ -371,6 +569,7 @@ sub complete_callback {
     my ($self, $callback_id, %args) = @_;
     my $op = $self->_find_callback($callback_id);
     $self->_complete($op, 'CallbackDetails', %args);
+    $self->_record_completion($op);
     $self->{updated}{ $op->{Id} } = 1;
 }
 
@@ -400,6 +599,7 @@ sub complete_invoke {
     croak "invoke $id is not found" unless $op && $op->{Type} eq 'CHAINED_INVOKE';
     croak "invoke $id is already completed" unless $op->{Status} eq 'STARTED';
     $self->_complete($op, 'ChainedInvokeDetails', %args);
+    $self->_record_completion($op);
     $self->{updated}{ $op->{Id} } = 1;
 }
 
@@ -422,10 +622,40 @@ sub invoke {
         UpdatedOperationIds   => [ sort keys %{ $self->{updated} } ],
     };
     $self->{updated} = {};
-    my $output = $handler->($payload, $args{lambda_context});
+    my $start = $self->{now} / 1000;
+    my $output;
+    my $ok = eval { $output = $handler->($payload, $args{lambda_context}); 1 };
+    if (!$ok) {
+        # the invocation failed. Lambda retries it.
+        my $error = $@;
+        $self->_record_invocation($start, AWS::Lambda::DurableExecution::Error->error_object_from($error));
+        die $error;
+    }
     # the response must be serializable as JSON
     JSON::XS->new->utf8->encode($output);
+    $self->_record_invocation($start, undef, $output);
     return $output;
+}
+
+sub _record_invocation {
+    my ($self, $start, $error, $output) = @_;
+    $self->_record_event('InvocationCompleted', undef, {
+        StartTimestamp => $start,
+        EndTimestamp   => $self->{now} / 1000,
+        RequestId      => "invocation-$self->{invocations}",
+        Error          => _payload($error),
+    });
+    return unless ref $output eq 'HASH';
+    my $status = $output->{Status} // '';
+    my $completed = $self->{completed} // {};
+    my $execution = { Id => $self->execution_id };
+    if ($status eq 'SUCCEEDED') {
+        my $result = $output->{Result};
+        $result = $completed->{Result} if !defined $result || $result eq '';
+        $self->_record_event('ExecutionSucceeded', $execution, { Result => _payload($result) });
+    } elsif ($status eq 'FAILED') {
+        $self->_record_event('ExecutionFailed', $execution, { Error => _payload($output->{Error} // $completed->{Error}) });
+    }
 }
 
 # invoke the handler until it completes.
@@ -552,6 +782,22 @@ Completes the chained invoke with C<result>, or with C<status> and C<error>.
 =head2 operation($id), user_operations, find_operations(%cond), open_callbacks, open_invokes
 
 Return the raw operations.
+
+=head2 events
+
+The history events, in the form of C<GetDurableExecutionHistory>.
+
+=head2 revoke_token_after($n)
+
+Omits the checkpoint token in the response of the C<$n>-th checkpoint from now.
+
+=head2 fail_checkpoints($n, after => $skip, retryable => $bool)
+
+Fails the C<$n> checkpoints after C<$skip> checkpoints.
+
+=head2 lose_operation($id), reset_operation_to_started($id)
+
+Remove the operation and its children, or reset the operation to C<STARTED>.
 
 =head2 calls
 

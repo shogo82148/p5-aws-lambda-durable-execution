@@ -156,6 +156,70 @@ sub send_callback_heartbeat {
     );
 }
 
+# Invoke
+# https://docs.aws.amazon.com/lambda/latest/api/API_Invoke.html
+# It returns the status code, the raw payload and the headers of the response.
+sub invoke {
+    my ($self, %args) = @_;
+    my $function_name = $args{function_name} // croak 'function_name is required';
+    my %headers;
+    $headers{'x-amz-invocation-type'} = $args{invocation_type} if defined $args{invocation_type};
+    $headers{'x-amz-durable-execution-name'} = $args{durable_execution_name} if defined $args{durable_execution_name};
+    my %query;
+    $query{Qualifier} = $args{qualifier} if defined $args{qualifier};
+    my $resp = $self->_request(
+        error_class  => 'AWS::Lambda::DurableExecution::Error::Invocation',
+        method       => 'POST',
+        path         => "/2015-03-31/functions/" . _uri_escape($function_name) . "/invocations",
+        query        => \%query,
+        raw_body     => $args{payload} // '',
+        content_type => 'application/json',
+        headers      => \%headers,
+        raw_response => 1,
+        # retrying may start another execution.
+        max_attempts => 1,
+    );
+    my $h = $resp->{headers} // {};
+    return {
+        StatusCode          => $resp->{status},
+        Payload             => $resp->{content},
+        FunctionError       => $h->{'x-amz-function-error'},
+        ExecutedVersion     => $h->{'x-amz-executed-version'},
+        DurableExecutionArn => $h->{'x-amz-durable-execution-arn'},
+    };
+}
+
+# GetDurableExecution
+# https://docs.aws.amazon.com/lambda/latest/api/API_GetDurableExecution.html
+sub get_durable_execution {
+    my ($self, %args) = @_;
+    my $arn = $args{durable_execution_arn} // croak 'durable_execution_arn is required';
+    return $self->_request(
+        error_class => 'AWS::Lambda::DurableExecution::Error::Invocation',
+        method      => 'GET',
+        path        => "/$API_VERSION/durable-executions/" . _uri_escape($arn),
+    );
+}
+
+# GetDurableExecutionHistory
+# https://docs.aws.amazon.com/lambda/latest/api/API_GetDurableExecutionHistory.html
+sub get_durable_execution_history {
+    my ($self, %args) = @_;
+    my $arn = $args{durable_execution_arn} // croak 'durable_execution_arn is required';
+    my %query;
+    $query{IncludeExecutionData} = $args{include_execution_data} ? 'true' : 'false'
+        if defined $args{include_execution_data};
+    $query{MaxItems} = $args{max_items} if defined $args{max_items};
+    $query{Marker} = $args{marker} if defined $args{marker} && $args{marker} ne '';
+    $query{ReverseOrder} = $args{reverse_order} ? 'true' : 'false' if defined $args{reverse_order};
+    return $self->_request(
+        error_class => 'AWS::Lambda::DurableExecution::Error::Invocation',
+        method      => 'GET',
+        path        => "/$API_VERSION/durable-executions/" . _uri_escape($arn) . "/history",
+        query       => \%query,
+    );
+}
+
 # a random UUID (version 4)
 sub _generate_client_token {
     my @b = map { int rand 256 } 1..16;
@@ -174,7 +238,7 @@ sub _request {
     utf8::encode($content) if utf8::is_utf8($content);
     my $url = $self->{endpoint} . $path . ($query ne '' ? "?$query" : '');
 
-    my $max_attempts = $self->{max_attempts};
+    my $max_attempts = $args{max_attempts} // $self->{max_attempts};
     my ($resp, $error_code, $error_message);
     for my $attempt (1..$max_attempts) {
         my $headers = $self->_sign(
@@ -183,6 +247,7 @@ sub _request {
             query        => $query,
             content      => $content,
             content_type => $args{content_type} // 'application/json',
+            headers      => $args{headers},
         );
         delete $headers->{host}; # HTTP::Tiny sets the Host header by itself.
         $resp = $self->{http}->request($method, $url, {
@@ -190,6 +255,7 @@ sub _request {
             (length $content ? (content => $content) : ()),
         });
         if ($resp->{success}) {
+            return $resp if $args{raw_response};
             my $body = $resp->{content};
             return {} unless defined $body && length $body;
             return $JSON->decode($body);
@@ -283,6 +349,9 @@ sub _sign {
     );
     $headers{'content-type'} = $args{content_type} if length $args{content};
     $headers{'x-amz-security-token'} = $session_token if defined $session_token && $session_token ne '';
+    # sign the extra headers too. send them in the canonical form, so that they match the signature.
+    my $extra = $args{headers} // {};
+    $headers{ lc $_ } = _trim($extra->{$_}) for keys %$extra;
 
     my @signed = sort keys %headers;
     my $canonical_headers = join '', map { "$_:" . _trim($headers{$_}) . "\n" } @signed;
@@ -374,6 +443,26 @@ and the region from C<AWS_REGION>. Lambda sets these environment values in the e
 You can override the endpoint with C<AWS_ENDPOINT_URL_LAMBDA>.
 
 L<AWS::Lambda::DurableExecution> uses this client to call C<CheckpointDurableExecution> and C<GetDurableExecutionState>.
+
+L<AWS::Lambda::DurableExecution::Test::CloudRunner> uses the following methods to test deployed functions.
+
+=over
+
+=item invoke(function_name => $name, payload => $json, invocation_type => $type, qualifier => $qualifier, durable_execution_name => $name)
+
+Calls C<Invoke>. It doesn't retry, because a retry may start another execution.
+It returns a hash reference that has C<StatusCode>, C<Payload> (the raw payload),
+C<FunctionError>, C<ExecutedVersion> and C<DurableExecutionArn>.
+
+=item get_durable_execution(durable_execution_arn => $arn)
+
+Calls C<GetDurableExecution>.
+
+=item get_durable_execution_history(durable_execution_arn => $arn, include_execution_data => 1, max_items => $n, marker => $marker)
+
+Calls C<GetDurableExecutionHistory>.
+
+=back
 
 =head1 LICENSE
 

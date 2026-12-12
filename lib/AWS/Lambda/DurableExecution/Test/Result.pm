@@ -26,6 +26,7 @@ sub new {
         operations  => $args{operations} // [],
         completed   => $args{completed},
         invocations => $args{invocations} // 0,
+        events      => $args{events} // [],
         cap_reached => $args{cap_reached} ? 1 : 0,
     }, $class;
 }
@@ -35,38 +36,63 @@ sub output      { $_[0]->{output} }
 sub invocations { $_[0]->{invocations} }
 sub cap_reached { $_[0]->{cap_reached} }
 
+sub events {
+    my ($self, @types) = @_;
+    my @events = @{ $self->{events} };
+    if (@types) {
+        my %types = map { $_ => 1 } @types;
+        @events = grep { $types{ $_->{EventType} } } @events;
+    }
+    return @events;
+}
+
 sub raw_result {
+    my $self = shift;
+    return ($self->_raw_result)[0];
+}
+
+# returns the result, and whether it is truncated.
+sub _raw_result {
     my $self = shift;
     return undef unless ($self->status // '') eq 'SUCCEEDED';
     my $result = $self->{output}{Result};
     # a large result is checkpointed on the execution instead of the response.
     if ((!defined $result || $result eq '') && $self->{completed}) {
-        $result = $self->{completed}{Result};
+        return ($self->{completed}{Result}, ($self->{completed}{_truncated} || {})->{Result});
     }
     return $result;
 }
 
 sub result {
     my $self = shift;
-    my $raw = $self->raw_result;
+    my ($raw, $truncated) = $self->_raw_result;
+    croak 'the result of the execution is truncated in the history' if $truncated;
     return undef if !defined $raw || $raw eq '';
     return $JSON->decode($raw);
 }
 
 sub raw_error {
     my $self = shift;
-    return undef unless ($self->status // '') eq 'FAILED';
+    return ($self->_raw_error)[0];
+}
+
+# returns the error, and whether it is truncated.
+sub _raw_error {
+    my $self = shift;
+    my $status = $self->status // '';
+    return undef if $status eq 'SUCCEEDED' || $status eq 'PENDING' || $status eq '';
     my $error = $self->{output}{Error};
     # a large error is checkpointed on the execution instead of the response.
     if (!defined $error && $self->{completed}) {
-        $error = $self->{completed}{Error};
+        return ($self->{completed}{Error} // {}, ($self->{completed}{_truncated} || {})->{Error});
     }
     return $error // {};
 }
 
 sub error {
     my $self = shift;
-    my $error = $self->raw_error;
+    my ($error, $truncated) = $self->_raw_error;
+    croak 'the error of the execution is truncated in the history' if $truncated;
     return undef unless defined $error;
     return AWS::Lambda::DurableExecution::Error->from_error_object($error);
 }
@@ -193,6 +219,7 @@ It is a snapshot of the execution at the end of the run.
 =head2 status
 
 C<SUCCEEDED>, C<FAILED> or C<PENDING>.
+The result of L<AWS::Lambda::DurableExecution::Test::CloudRunner> may also be C<TIMED_OUT> or C<STOPPED>.
 C<PENDING> means that the execution waits for a callback or a chained invoke,
 or that the runner reached C<max_invocations> (see L</cap_reached>).
 
@@ -223,6 +250,17 @@ Returns true if the runner stopped because it reached C<max_invocations>.
 =head2 invocations
 
 The number of the invocations of the handler since the execution started.
+
+=head2 events([@event_types])
+
+Returns the history events of the execution, oldest first, in the form of C<GetDurableExecutionHistory>.
+Pass event types such as C<StepFailed> to filter the events.
+L<AWS::Lambda::DurableExecution::Test::LocalRunner> records them on the virtual clock:
+an event for each checkpointed update and for each completion by the runner,
+C<InvocationCompleted> for each invocation, and the start and the end of the execution.
+
+    my ($failed) = $result->events('StepFailed');
+    is $failed->{StepFailedDetails}{RetryDetails}{CurrentAttempt}, 1;
 
 =head2 operations(%conditions)
 
