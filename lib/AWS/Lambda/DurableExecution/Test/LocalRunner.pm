@@ -5,7 +5,7 @@ use strict;
 use warnings;
 use Carp qw(croak);
 use JSON::XS ();
-use Scalar::Util qw(weaken);
+use Scalar::Util qw(blessed weaken);
 use Storable qw(dclone);
 use AWS::Lambda::DurableExecution;
 use AWS::Lambda::DurableExecution::Error;
@@ -56,10 +56,14 @@ sub reset { ## no critic (ProhibitBuiltinHomonyms)
     $self->{invoked} = {};   # operation ID => the runner of the invoked durable function
     $self->{replied} = {};   # callback IDs that on_callback handled
     $self->{runner_error} = undef;
+    $self->{invocation_failed} = 0;
+    $self->{last_result} = undef;
     return $self;
 }
 
 sub now { $_[0]->{service}->now }
+
+sub execution_arn { $_[0]->{service}->arn }
 
 sub _start {
     my ($self, @args) = @_;
@@ -77,10 +81,22 @@ sub _invoke_once {
     my $self = shift;
     local $AWS::Lambda::DurableExecution::CLIENT = $self->{service};
     $self->{runner_error} = undef;
-    my $output = $self->{service}->invoke($self->{handler}, lambda_context => $self->{lambda_context});
-    if (defined(my $error = $self->{runner_error})) {
+    $self->{invocation_failed} = 0;
+    my $output;
+    my $ok = eval {
+        $output = $self->{service}->invoke($self->{handler}, lambda_context => $self->{lambda_context});
+        1;
+    };
+    my $error = $@;
+    if (defined(my $runner_error = $self->{runner_error})) {
         $self->{runner_error} = undef;
-        die $error;
+        die $runner_error;
+    }
+    if (!$ok) {
+        # Lambda retries the invocation that failed with a retryable error.
+        die $error unless blessed $error && $error->isa('AWS::Lambda::DurableExecution::Error::Invocation') && $error->is_retryable;
+        $self->{invocation_failed} = 1;
+        $output = { Status => 'PENDING' };
     }
     croak 'the handler returned an unexpected response' unless ref $output eq 'HASH' && defined $output->{Status};
     $self->{last_output} = $output;
@@ -90,11 +106,12 @@ sub _invoke_once {
 sub _result {
     my ($self, $output, %args) = @_;
     my $service = $self->{service};
-    return AWS::Lambda::DurableExecution::Test::Result->new(
+    return $self->{last_result} = AWS::Lambda::DurableExecution::Test::Result->new(
         output      => dclone($output),
         operations  => [ map { dclone($_) } $service->user_operations ],
         completed   => $service->completed ? dclone($service->completed) : undef,
         invocations => $service->invocations,
+        events      => dclone($service->events),
         cap_reached => $args{cap_reached},
     );
 }
@@ -112,11 +129,13 @@ sub run {
     if ($self->{last_output}) {
         $self->_continue_invoked;
         # The service invokes the handler when an operation is ready.
-        $service->advance unless $service->has_updates;
+        $service->advance unless $service->has_updates || $self->{invocation_failed};
     }
     my $output;
     for (1 .. $self->{max_invocations}) {
         $output = $self->_invoke_once;
+        # Lambda retries the failed invocation.
+        next if $self->{invocation_failed};
         return $self->_result($output) if $output->{Status} ne 'PENDING';
         # elapse the waits and the step retries.
         next if $service->advance;
@@ -127,6 +146,76 @@ sub run {
         # nothing is pending. the service invokes the handler again.
     }
     return $self->_result($output, cap_reached => 1);
+}
+
+sub start {
+    my ($self, $event) = @_;
+    croak 'the execution is already started. call reset to start over' if $self->{service}->is_started;
+    $self->_start($event);
+    return $self->execution_arn;
+}
+
+sub _is_completed {
+    my $self = shift;
+    my $status = $self->{last_output} ? $self->{last_output}{Status} : '';
+    return $status ne '' && $status ne 'PENDING';
+}
+
+sub wait_for_callback {
+    my ($self, $name) = @_;
+    croak 'wait_for_callback: name is required' unless defined $name;
+    my $callback = $self->open_callback($name);
+    return $callback if $callback;
+    croak "wait_for_callback: the execution is already completed" if $self->_is_completed;
+    my $result = $self->run;
+    $callback = $self->open_callback($name);
+    croak "wait_for_callback: the execution doesn't wait for the callback named '$name' (status: " . $result->status . ')'
+        unless $callback;
+    return $callback;
+}
+
+sub wait_for_result {
+    my $self = shift;
+    croak 'wait_for_result: the execution is not started' unless $self->{service}->is_started;
+    return $self->{last_result} if $self->_is_completed && $self->{last_result};
+    return $self->run;
+}
+
+#### fault injection
+
+sub revoke_token_after {
+    my ($self, $n) = @_;
+    $self->{service}->revoke_token_after($n);
+    return $self;
+}
+
+sub fail_checkpoints {
+    my ($self, $n, %args) = @_;
+    $self->{service}->fail_checkpoints($n, %args);
+    return $self;
+}
+
+sub _find_operation {
+    my ($self, $method, $name) = @_;
+    croak "$method: name is required" unless defined $name;
+    my @ops = grep { ($_->{Name} // '') eq $name } $self->{service}->user_operations;
+    croak "$method: no operation is named '$name'" unless @ops;
+    croak "$method: " . scalar(@ops) . " operations are named '$name'" if @ops > 1;
+    return $ops[0];
+}
+
+sub lose_checkpoint {
+    my ($self, $name) = @_;
+    my $op = $self->_find_operation('lose_checkpoint', $name);
+    $self->{service}->lose_operation($op->{Id});
+    return $self;
+}
+
+sub reset_checkpoint_to_started {
+    my ($self, $name) = @_;
+    my $op = $self->_find_operation('reset_checkpoint_to_started', $name);
+    $self->{service}->reset_operation_to_started($op->{Id});
+    return $self;
 }
 
 sub advance_time {
@@ -504,10 +593,40 @@ Returns an L<AWS::Lambda::DurableExecution::Test::Result>.
 The failure of the workflow is not an exception: the result has the status C<FAILED>.
 C<run> dies only when the runner can't run the handler.
 
+If an invocation fails with a retryable error, such as a failure of the checkpoint API,
+C<run> invokes the handler again, as Lambda retries the invocation.
+The C<InvocationCompleted> event of the failed invocation has the error.
+
 =head2 invoke([$event])
 
 Invokes the handler only once, without elapsing time.
 Returns an L<AWS::Lambda::DurableExecution::Test::Result>.
+If the invocation fails with a retryable error, the result is C<PENDING>.
+
+=head2 start([$event])
+
+Starts the execution without invoking the handler, and returns the ARN of the execution.
+C<start>, L</wait_for_callback>, C<send_callback_success> and L</wait_for_result> are common to
+L<AWS::Lambda::DurableExecution::Test::CloudRunner>, so the same test can run locally and on AWS.
+
+    $runner->start({ id => 42 });
+    my $callback = $runner->wait_for_callback('approval');
+    $runner->send_callback_success(callback_id => $callback->callback_id, result => 'yes');
+    my $result = $runner->wait_for_result;
+
+=head2 wait_for_callback($name)
+
+Runs the execution until it waits for the callback named C<$name>, and returns the callback.
+It dies if the execution doesn't wait for it.
+
+=head2 wait_for_result
+
+Runs the execution, and returns the result.
+If the execution has already completed, it returns the last result.
+
+=head2 execution_arn
+
+The ARN of the execution.
 
 =head2 advance_time
 
@@ -620,6 +739,35 @@ C<$name> is the name of the operation, or the function name if the invoke has no
         result      => 'yes',
     );
     $result = $runner->run;
+
+=head2 revoke_token_after($n)
+
+Omits the checkpoint token in the response of the C<$n>-th checkpoint from now.
+The service does it when it wants to end the invocation.
+The handler ends the invocation with C<PENDING>, and C<run> invokes it again.
+Counted are the calls of the checkpoint API, not the operations.
+
+=head2 fail_checkpoints($n, %options)
+
+Fails the next C<$n> checkpoints.
+The C<after> option skips the checkpoints before the failures.
+With the C<retryable> option, the checkpoints fail with a server error, and the invocation fails;
+the updates in the failed checkpoints are lost, and C<run> invokes the handler again.
+Without it, they fail with C<InvalidParameterValueException>, and the execution fails.
+
+    $runner->fail_checkpoints(1, after => 2, retryable => 1);
+
+=head2 lose_checkpoint($name)
+
+Removes the operation named C<$name> and its children, as if their checkpoints were lost.
+The next invocation runs the operation again.
+Use it to check that the steps are safe to run twice.
+
+=head2 reset_checkpoint_to_started($name)
+
+Resets the operation named C<$name> to C<STARTED>, as if its completion was lost.
+An C<at-most-once> step fails with L<AWS::Lambda::DurableExecution::Error::StepInterrupted|AWS::Lambda::DurableExecution::Error>
+instead of running again.
 
 =head2 service
 
