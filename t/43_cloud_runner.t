@@ -86,9 +86,24 @@ sub fake_lambda {
                 my $runner = AWS::Lambda::DurableExecution::Test::LocalRunner->new(handler => $handler, arn => $arn);
                 $runner->start(decode_json($body));
                 # the executions named paused-* are paused twice after the first invocation.
-                $executions{$arn} = { runner => $runner, polled => 0, paused => ($execution_name =~ /\Apaused/ ? 2 : 0) };
+                # the executions named hidden-* are not found by the first two requests,
+                # and the executions named never-* are never found,
+                # as the service creates the execution after the asynchronous invocation returns.
+                my $hidden = $execution_name =~ /\Ahidden/ ? 2 : $execution_name =~ /\Anever/ ? 1e9 : 0;
+                $executions{$arn} = { runner => $runner, polled => 0, hidden => $hidden, paused => ($execution_name =~ /\Apaused/ ? 2 : 0) };
             }
             return [202, ['X-Amz-Durable-Execution-Arn' => $arn], ['']];
+        }
+
+        my $not_found = sub {
+            return $respond->(404, { message => 'Durable Execution does not exist' }, 'X-Amzn-ErrorType' => 'ResourceNotFoundException');
+        };
+        if ($env->{REQUEST_METHOD} eq 'GET' && $path =~ m{\A/2025-12-01/durable-executions/(.+?)(?:/history)?\z}) {
+            my $execution = $executions{$1} or return $not_found->();
+            if ($execution->{hidden} > 0) {
+                $execution->{hidden}--;
+                return $not_found->();
+            }
         }
 
         if ($env->{REQUEST_METHOD} eq 'GET' && $path =~ m{\A/2025-12-01/durable-executions/(.+)/history\z}) {
@@ -251,6 +266,36 @@ subtest 'failed workflow' => sub {
     like $result->error->message, qr/broken/;
     is $result->operation('broken')->status, 'FAILED';
     is $result->operation('broken')->error->message, 'broken';
+
+    # wait_for_callback reports the error of the failed execution.
+    $runner = cloud_runner(function_name => 'broken:live');
+    $runner->start({});
+    eval { $runner->wait_for_callback('approval') };
+    like $@, qr/doesn't wait for the callback named 'approval' \(status: FAILED, error: \S+: broken/;
+};
+
+subtest 'the execution is created after Invoke returns' => sub {
+    my $runner = cloud_runner(function_name => 'order:live');
+    $runner->start({ id => 3 }, execution_name => 'hidden-1');
+    my $callback = $runner->wait_for_callback('approval');
+    $runner->send_callback_success(callback_id => $callback->callback_id, result => 'ok');
+    my $result = $runner->wait_for_result;
+    is $result->status, 'SUCCEEDED';
+    is_deeply $result->result, { order => { id => 3 }, approval => 'ok' };
+
+    $runner = cloud_runner(function_name => 'order:live');
+    $runner->start({ id => 4 }, execution_name => 'hidden-2');
+    is $runner->result->status, 'PENDING', 'result waits until the execution is found';
+
+    $runner = cloud_runner(function_name => 'order:live');
+    $runner->start({ id => 5 }, execution_name => 'never-1');
+    eval { $runner->wait_for_result(timeout => 0.2) };
+    like $@, qr/wait_for_result: the execution \S+ is not found after 0.2 seconds/;
+
+    # an attached execution must exist.
+    $runner = cloud_runner(function_name => 'order:live')->attach('arn:aws:lambda:us-east-1:123456789012:function:order:live/durable-execution/unknown/id');
+    eval { $runner->result };
+    is $@->error_code, 'ResourceNotFoundException', 'attach does not wait';
 };
 
 subtest 'paused execution' => sub {
