@@ -99,11 +99,15 @@ sub fake_lambda {
 
         if ($env->{REQUEST_METHOD} eq 'POST' && $path =~ m{\A/2025-12-01/durable-execution-callbacks/(.+)/(succeed|fail|heartbeat)\z}) {
             my ($callback_id, $action) = ($1, $2);
-            my ($execution) = grep {
+            my @found = grep {
                 grep { $_->callback_id eq $callback_id } $_->{runner}->open_callbacks
             } values %executions;
             return $respond->(404, { message => 'callback not found' }, 'X-Amzn-ErrorType' => 'ResourceNotFoundException')
-                unless $execution;
+                unless @found;
+            # the callback IDs must be unique across the executions.
+            return $respond->(500, { message => "callback $callback_id is open in " . scalar(@found) . ' executions' })
+                if @found > 1;
+            my ($execution) = @found;
             my $runner = $execution->{runner};
             if ($action eq 'succeed') {
                 $runner->send_callback_success(callback_id => $callback_id, result => $body);

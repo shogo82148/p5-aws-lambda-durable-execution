@@ -14,6 +14,10 @@ use AWS::Lambda::DurableExecution::Error;
 
 my $JSON = JSON::XS->new->allow_nonref->canonical;
 
+# The callback IDs are unique in the process, as they are unique in the service.
+# The tests that run many executions find the execution by the callback ID.
+my $CALLBACK_SEQ = 0;
+
 # The default start time of executions, in seconds since the epoch.
 my $DEFAULT_START_TIME = 1700000000;
 
@@ -57,7 +61,6 @@ sub new {
         order        => [],
         token_seq    => 0,
         token        => undef,
-        callback_seq => 0,
         calls        => [],
         page_size    => $args{page_size}, # paginate the initial state if set
         updated      => {},
@@ -463,8 +466,8 @@ sub _apply {
             $op->{_due} = $self->{now} + $op->{_wait_seconds} * 1000;
             $op->{WaitDetails} = { ScheduledEndTimestamp => $op->{_due} };
         } elsif ($type eq 'CALLBACK') {
-            $self->{callback_seq}++;
-            $op->{CallbackDetails} = { CallbackId => "callback$self->{callback_seq}" };
+            $CALLBACK_SEQ++;
+            $op->{CallbackDetails} = { CallbackId => "callback$CALLBACK_SEQ" };
             $op->{_callback_options} = $u->{CallbackOptions};
         } elsif ($type eq 'CHAINED_INVOKE') {
             $op->{ChainedInvokeDetails} = {};
