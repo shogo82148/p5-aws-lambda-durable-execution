@@ -353,15 +353,22 @@ sub _invoke_completion {
 }
 
 # continue the invoked durable functions that the test changed.
+# returns the number of the invoked functions that ran.
 sub _continue_invoked {
     my $self = shift;
     my $service = $self->{service};
+    my $count = 0;
     for my $op ($service->open_invokes) {
         my $runner = $self->{invoked}{ $op->{Id} } or next;
+        # the test may have changed a function that the invoked function invoked.
+        # continuing it may complete a chained invoke of the invoked function.
+        $runner->_continue_invoked;
         next unless $runner->service->has_updates || $runner->_reply_callbacks;
         my @completion = _invoke_completion($runner->run);
         $service->complete_invoke($op->{Id}, @completion) if @completion;
+        $count++;
     }
+    return $count;
 }
 
 sub complete_invoke {

@@ -198,6 +198,40 @@ subtest 'invoked durable function waits for a callback' => sub {
     is $result->operation('ask')->error->message, 'rejected';
 };
 
+subtest 'nested invoked durable functions' => sub {
+    my %runs;
+    my $runner = $RUNNER->new(handler => durable_execution(sub {
+        my ($event, $ctx) = @_;
+        return 'root:' . $ctx->invoke('middle', {}, { name => 'call-middle' });
+    }));
+    $runner->register_durable_function(middle => durable_execution(sub {
+        my ($event, $ctx) = @_;
+        $runs{middle}++;
+        return 'middle:' . $ctx->invoke('leaf', {}, { name => 'call-leaf' });
+    }));
+    $runner->register_durable_function(leaf => durable_execution(sub {
+        my ($event, $ctx) = @_;
+        return 'leaf:' . $ctx->wait_for_callback('approval', sub {});
+    }));
+
+    my $result = $runner->run({});
+    is $result->status, 'PENDING';
+    my $leaf = $runner->invoked_runner('call-middle')->invoked_runner('call-leaf');
+    my $callback = $leaf->open_callback('approval');
+    ok $callback;
+
+    # the blocked functions are not invoked again.
+    is $runner->run->status, 'PENDING';
+    is $runs{middle}, 1;
+
+    # completing the callback of the leaf resumes the middle and the root.
+    $leaf->send_callback_success(callback_id => $callback->callback_id, result => 'ok');
+    $result = $runner->run;
+    is $result->status, 'SUCCEEDED';
+    is $result->result, 'root:middle:leaf:ok';
+    is $runs{middle}, 2;
+};
+
 subtest 'max_invoke_depth' => sub {
     my $recursive;
     $recursive = durable_execution(sub {
