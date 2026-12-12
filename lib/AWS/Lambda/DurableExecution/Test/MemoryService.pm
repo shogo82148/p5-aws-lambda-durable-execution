@@ -14,8 +14,14 @@ use AWS::Lambda::DurableExecution::Error;
 
 my $JSON = JSON::XS->new->allow_nonref->canonical;
 
-# The fixed start time of executions, in milliseconds.
-my $START_TIMESTAMP = 1700000000000;
+# The default start time of executions, in seconds since the epoch.
+my $DEFAULT_START_TIME = 1700000000;
+
+# The limits that the service applies to each checkpoint update.
+our $STEP_PAYLOAD_LIMIT     = 262144;
+our $ERROR_OBJECT_LIMIT     = 262144;
+our $INVOKE_INPUT_LIMIT     = 1048576;
+our $EXECUTION_RESULT_LIMIT = 6291456;
 
 my %DETAILS_KEY = (
     STEP           => 'StepDetails',
@@ -40,6 +46,10 @@ sub new {
         revoke_token => $args{revoke_token}, # code ref: return true to omit the token
         invocations  => 0,
         completed    => undef,
+        # the virtual clock, in milliseconds since the epoch.
+        now          => int(($args{start_time} // $DEFAULT_START_TIME) * 1000),
+        # called when a chained invoke starts.
+        on_invoke    => $args{on_invoke},
     }, $class;
     $self->{token} = $self->_next_token;
     return $self;
@@ -49,6 +59,15 @@ sub arn { $_[0]->{arn} }
 sub calls { $_[0]->{calls} }
 sub invocations { $_[0]->{invocations} }
 sub completed { $_[0]->{completed} }
+
+# the virtual clock in seconds since the epoch.
+sub now { $_[0]->{now} / 1000 }
+
+sub on_invoke {
+    my $self = shift;
+    $self->{on_invoke} = shift if @_;
+    return $self->{on_invoke};
+}
 
 sub _next_token {
     my $self = shift;
@@ -74,7 +93,7 @@ sub start {
         Id               => $self->execution_id,
         Type             => 'EXECUTION',
         Status           => 'STARTED',
-        StartTimestamp   => $START_TIMESTAMP,
+        StartTimestamp   => $self->{now},
         ExecutionDetails => { InputPayload => $JSON->encode($input // {}) },
     });
 }
@@ -119,10 +138,17 @@ sub checkpoint {
         die "Payload must be a string" if ref $u->{Payload};
         die "Name is too long" if defined $u->{Name} && length $u->{Name} > 256;
     }
+    _validate_limits($args{updates});
     my @changed;
     for my $u (@{ $args{updates} }) {
         my $op = $self->_apply($u);
-        push @changed, _public($op) if $op;
+        next unless $op;
+        if ($u->{Type} eq 'CHAINED_INVOKE' && $u->{Action} eq 'START' && $self->{on_invoke}) {
+            # run the invoked function, and report its result in this response.
+            my %completion = $self->{on_invoke}->(dclone($op));
+            $self->_complete($op, 'ChainedInvokeDetails', %completion) if %completion;
+        }
+        push @changed, _public($op);
     }
     my $revoke = $self->{revoke_token} && $self->{revoke_token}->($args{updates});
     my $is_terminal = grep { $_->{Type} eq 'EXECUTION' } @{ $args{updates} };
@@ -153,6 +179,58 @@ sub get_execution_state {
     };
 }
 
+sub _byte_length {
+    my $str = shift;
+    return 0 unless defined $str;
+    utf8::encode($str) if utf8::is_utf8($str);
+    return length $str;
+}
+
+sub _service_error {
+    my ($code, $message) = @_;
+    AWS::Lambda::DurableExecution::Error::Checkpoint->throw(
+        message     => "$code: $message",
+        status_code => 400,
+        error_code  => $code,
+        retryable   => 0,
+    );
+}
+
+# The service checks the shape of the request before the sizes of the payloads.
+sub _validate_limits {
+    my $updates = shift;
+    my $pos = 0;
+    for my $u (@$updates) {
+        $pos++;
+        if ($u->{Type} eq 'WAIT' && $u->{Action} eq 'START') {
+            my $seconds = ($u->{WaitOptions} || {})->{WaitSeconds} // 0;
+            _service_error('ValidationException',
+                "1 validation error detected: Value '$seconds' at 'updates.$pos.member.waitOptions.waitSeconds' "
+                . "failed to satisfy constraint: Member must have value greater than or equal to 1") if $seconds < 1;
+        }
+        if ($u->{Type} eq 'EXECUTION' && $u->{Action} eq 'SUCCEED' && _byte_length($u->{Payload}) > $EXECUTION_RESULT_LIMIT) {
+            _service_error('ValidationException',
+                "1 validation error detected: Value at 'updates.$pos.member.payload' "
+                . "failed to satisfy constraint: Member must have length less than or equal to $EXECUTION_RESULT_LIMIT");
+        }
+    }
+    for my $u (@$updates) {
+        my $size = _byte_length($u->{Payload});
+        if ($u->{Type} eq 'STEP' && ($u->{Action} eq 'SUCCEED' || $u->{Action} eq 'RETRY') && $size > $STEP_PAYLOAD_LIMIT) {
+            _service_error('InvalidParameterValueException',
+                "STEP output payload size must be less than or equal to $STEP_PAYLOAD_LIMIT bytes.");
+        }
+        if ($u->{Type} eq 'CHAINED_INVOKE' && $u->{Action} eq 'START' && $size > $INVOKE_INPUT_LIMIT) {
+            _service_error('InvalidParameterValueException',
+                "CHAINED_INVOKE input payload size must be less than or equal to $INVOKE_INPUT_LIMIT bytes.");
+        }
+        if (defined $u->{Error} && length(JSON::XS->new->utf8->canonical->encode($u->{Error})) > $ERROR_OBJECT_LIMIT) {
+            _service_error('InvalidParameterValueException',
+                "Error object size must be less than or equal to $ERROR_OBJECT_LIMIT bytes.");
+        }
+    }
+}
+
 # a copy of the operation without the private fields.
 sub _public {
     my $op = dclone(shift);
@@ -181,14 +259,15 @@ sub _apply {
             (defined $u->{SubType}  ? (SubType  => $u->{SubType})  : ()),
             (defined $u->{Name}     ? (Name     => $u->{Name})     : ()),
             (defined $u->{ParentId} ? (ParentId => $u->{ParentId}) : ()),
-            StartTimestamp => $START_TIMESTAMP,
+            StartTimestamp => $self->{now},
         };
         $op->{Status} = 'STARTED';
         if ($type eq 'STEP') {
             $op->{StepDetails} //= { Attempt => 0 };
         } elsif ($type eq 'WAIT') {
-            $op->{WaitDetails} = { ScheduledEndTimestamp => $START_TIMESTAMP + $u->{WaitOptions}{WaitSeconds} * 1000 };
             $op->{_wait_seconds} = $u->{WaitOptions}{WaitSeconds};
+            $op->{_due} = $self->{now} + $op->{_wait_seconds} * 1000;
+            $op->{WaitDetails} = { ScheduledEndTimestamp => $op->{_due} };
         } elsif ($type eq 'CALLBACK') {
             $self->{callback_seq}++;
             $op->{CallbackDetails} = { CallbackId => "callback$self->{callback_seq}" };
@@ -207,48 +286,66 @@ sub _apply {
     my $key = $DETAILS_KEY{$type};
     if ($action eq 'SUCCEED') {
         $op->{Status} = 'SUCCEEDED';
+        $op->{EndTimestamp} = $self->{now};
         $op->{$key}{Result} = $u->{Payload} if defined $u->{Payload};
         if ($u->{ContextOptions} && $u->{ContextOptions}{ReplayChildren}) {
             $op->{$key}{ReplayChildren} = JSON::XS::true;
         }
     } elsif ($action eq 'FAIL') {
         $op->{Status} = 'FAILED';
+        $op->{EndTimestamp} = $self->{now};
         $op->{$key}{Error} = $u->{Error};
     } elsif ($action eq 'RETRY') {
         $op->{Status} = 'PENDING';
         $op->{StepDetails}{Attempt}++;
         $op->{StepDetails}{Error} = $u->{Error} if $u->{Error};
         $op->{StepDetails}{Result} = $u->{Payload} if defined $u->{Payload};
-        $op->{_retry_delay} = $u->{StepOptions}{NextAttemptDelaySeconds};
+        $op->{_retry_delay} = $u->{StepOptions}{NextAttemptDelaySeconds} // 0;
+        $op->{_due} = $self->{now} + $op->{_retry_delay} * 1000;
+        $op->{StepDetails}{NextAttemptTimestamp} = $op->{_due};
     } else {
         die "unknown action $action";
     }
     return $op;
 }
 
-# Simulate the passage of time: elapse all the waits and step retries.
+# the waits and the step retries that wait for the time.
+sub _timers {
+    my $self = shift;
+    return grep {
+        ($_->{Type} eq 'WAIT' && $_->{Status} eq 'STARTED')
+            || ($_->{Type} eq 'STEP' && $_->{Status} eq 'PENDING')
+    } $self->user_operations;
+}
+
+# Simulate the passage of time: move the virtual clock to the earliest due time
+# of the waits and the step retries, and complete the ones that are due.
 # Returns the number of the operations that became ready.
 sub advance {
     my $self = shift;
+    my @timers = $self->_timers;
+    return 0 unless @timers;
+    my ($due) = sort { $a <=> $b } map { $_->{_due} // $self->{now} } @timers;
+    $self->{now} = $due if $due > $self->{now};
     my $count = 0;
-    for my $op ($self->user_operations) {
-        if ($op->{Type} eq 'WAIT' && $op->{Status} eq 'STARTED') {
+    for my $op (@timers) {
+        next if ($op->{_due} // $self->{now}) > $self->{now};
+        if ($op->{Type} eq 'WAIT') {
             $op->{Status} = 'SUCCEEDED';
-            $self->{updated}{ $op->{Id} } = 1;
-            $count++;
-        } elsif ($op->{Type} eq 'STEP' && $op->{Status} eq 'PENDING') {
+            $op->{EndTimestamp} = $self->{now};
+        } else {
             $op->{Status} = 'READY';
-            $self->{updated}{ $op->{Id} } = 1;
-            $count++;
         }
+        $self->{updated}{ $op->{Id} } = 1;
+        $count++;
     }
     return $count;
 }
 
-# the callbacks that wait for the result.
 # whether some operations changed since the last invocation.
 sub has_updates { scalar keys %{ $_[0]->{updated} } }
 
+# the callbacks that wait for the result.
 sub open_callbacks {
     my $self = shift;
     return grep { $_->{Status} eq 'STARTED' } $self->find_operations(Type => 'CALLBACK');
@@ -273,14 +370,20 @@ sub _find_callback {
 sub complete_callback {
     my ($self, $callback_id, %args) = @_;
     my $op = $self->_find_callback($callback_id);
+    $self->_complete($op, 'CallbackDetails', %args);
+    $self->{updated}{ $op->{Id} } = 1;
+}
+
+sub _complete {
+    my ($self, $op, $key, %args) = @_;
     if (exists $args{result}) {
         $op->{Status} = 'SUCCEEDED';
-        $op->{CallbackDetails}{Result} = $args{result};
+        $op->{$key}{Result} = $args{result} if defined $args{result};
     } else {
         $op->{Status} = $args{status} // 'FAILED';
-        $op->{CallbackDetails}{Error} = $args{error} if defined $args{error};
+        $op->{$key}{Error} = $args{error} if defined $args{error};
     }
-    $self->{updated}{ $op->{Id} } = 1;
+    $op->{EndTimestamp} = $self->{now};
 }
 
 sub heartbeat_callback {
@@ -296,13 +399,7 @@ sub complete_invoke {
     my $op = $self->{operations}{$id};
     croak "invoke $id is not found" unless $op && $op->{Type} eq 'CHAINED_INVOKE';
     croak "invoke $id is already completed" unless $op->{Status} eq 'STARTED';
-    if (exists $args{result}) {
-        $op->{Status} = 'SUCCEEDED';
-        $op->{ChainedInvokeDetails}{Result} = $args{result};
-    } else {
-        $op->{Status} = $args{status} // 'FAILED';
-        $op->{ChainedInvokeDetails}{Error} = $args{error} if defined $args{error};
-    }
+    $self->_complete($op, 'ChainedInvokeDetails', %args);
     $self->{updated}{ $op->{Id} } = 1;
 }
 
@@ -392,7 +489,21 @@ Paginate the execution state by this size.
 A code reference that receives the checkpointed updates.
 When it returns true, the response of the checkpoint omits the checkpoint token.
 
+=item start_time
+
+The start time of the virtual clock, in seconds since the epoch.
+
+=item on_invoke
+
+A code reference that is called with the operation when a chained invoke starts.
+It returns C<< (result => $payload) >> or C<< (status => $status, error => \%error) >>
+to complete the invoke in the response of the checkpoint, or an empty list to leave it open.
+
 =back
+
+The service limits the sizes of the checkpoints like the service does.
+The limits are C<$STEP_PAYLOAD_LIMIT>, C<$ERROR_OBJECT_LIMIT>, C<$INVOKE_INPUT_LIMIT>
+and C<$EXECUTION_RESULT_LIMIT> package variables, in bytes.
 
 =head2 start($input)
 
@@ -410,8 +521,17 @@ It dies if the execution doesn't complete in C<max_invocations> (default 20) inv
 
 =head2 advance
 
-Completes all the started waits and makes the step retries ready.
+Moves the virtual clock to the earliest due time of the started waits and the step retries,
+completes the waits that are due, and makes the step retries that are due ready.
 Returns the number of the operations that changed.
+
+=head2 now
+
+The virtual clock, in seconds since the epoch.
+
+=head2 on_invoke([$code])
+
+Gets or sets the C<on_invoke> callback.
 
 =head2 complete_callback($callback_id, %args)
 

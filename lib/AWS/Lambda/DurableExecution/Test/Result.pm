@@ -53,14 +53,22 @@ sub result {
     return $JSON->decode($raw);
 }
 
-sub error {
+sub raw_error {
     my $self = shift;
     return undef unless ($self->status // '') eq 'FAILED';
     my $error = $self->{output}{Error};
+    # a large error is checkpointed on the execution instead of the response.
     if (!defined $error && $self->{completed}) {
         $error = $self->{completed}{Error};
     }
-    return AWS::Lambda::DurableExecution::Error->from_error_object($error // {});
+    return $error // {};
+}
+
+sub error {
+    my $self = shift;
+    my $error = $self->raw_error;
+    return undef unless defined $error;
+    return AWS::Lambda::DurableExecution::Error->from_error_object($error);
 }
 
 sub _wrap {
@@ -101,6 +109,55 @@ sub operation_by_index {
     my ($self, $index) = @_;
     my $op = $self->{operations}[$index] or return undef;
     return ($self->_wrap($op))[0];
+}
+
+sub signature {
+    my $self = shift;
+    return [ map {
+        +{
+            type   => $_->{Type},
+            (defined $_->{SubType} ? (sub_type => $_->{SubType}) : ()),
+            (defined $_->{Name} ? (name => $_->{Name}) : ()),
+            status => $_->{Status},
+        }
+    } @{ $self->{operations} } ];
+}
+
+sub format_tree {
+    my $self = shift;
+    my $ops = $self->{operations};
+    my %ids = map { $_->{Id} => 1 } @$ops;
+    my %children;
+    my @roots;
+    for my $op (@$ops) {
+        if (defined $op->{ParentId} && $ids{ $op->{ParentId} }) {
+            push @{ $children{ $op->{ParentId} } }, $op;
+        } else {
+            push @roots, $op;
+        }
+    }
+    my $out = '';
+    my $walk;
+    $walk = sub {
+        my ($op, $depth) = @_;
+        my $line = ('  ' x $depth) . ($op->{Name} // '(unnamed)');
+        $line .= ' [' . $op->{Type} . (defined $op->{SubType} ? "/$op->{SubType}" : '') . ']';
+        $line .= " $op->{Status}";
+        my $details = $op->{StepDetails};
+        $line .= " attempt=$details->{Attempt}" if $details && $details->{Attempt};
+        my ($error) = map { $_->{Error} // () } grep { ref $_ eq 'HASH' }
+            map { $op->{$_} } qw(StepDetails ContextDetails CallbackDetails ChainedInvokeDetails);
+        if ($error) {
+            my $message = join ': ', grep { defined && $_ ne '' } $error->{ErrorType}, $error->{ErrorMessage};
+            ($message) = split /\n/, $message;
+            $line .= " error=$message" if defined $message && $message ne '';
+        }
+        $out .= "$line\n";
+        $walk->($_, $depth + 1) for @{ $children{ $op->{Id} } // [] };
+    };
+    $walk->($_, 0) for @roots;
+    undef $walk;
+    return $out;
 }
 
 sub operation_by_id {
@@ -154,6 +211,11 @@ Returns the error of the failed execution as an L<AWS::Lambda::DurableExecution:
 C<error_type> is the type of the original error, and C<message> is its message.
 It is C<undef> unless the execution failed.
 
+=head2 raw_error
+
+Returns the error object of the failed execution: a hash reference that has
+C<ErrorType>, C<ErrorMessage>, C<ErrorData> and C<StackTrace>.
+
 =head2 cap_reached
 
 Returns true if the runner stopped because it reached C<max_invocations>.
@@ -184,6 +246,28 @@ Returns the C<$index>-th operation, from 0.
 =head2 operation_by_id($id)
 
 Returns the operation that has the ID.
+
+=head2 signature
+
+Returns the shape of the operations: an array reference of hash references that have
+C<type>, C<sub_type>, C<name> and C<status>, in the order the operations were started.
+It doesn't have IDs or timestamps, so it is stable across runs.
+Compare it with the expected one to detect changes of the checkpoints:
+a different version of your workflow or of this module may break the running executions.
+
+    is_deeply $result->signature, [
+        { type => 'STEP', sub_type => 'Step', name => 'create-order', status => 'SUCCEEDED' },
+        { type => 'WAIT', sub_type => 'Wait', name => 'wait-for-shipping', status => 'SUCCEEDED' },
+    ];
+
+=head2 format_tree
+
+Returns the operations as an indented tree, for diagnostics.
+
+    diag $result->format_tree;
+    # create-order [STEP/Step] SUCCEEDED
+    # approval [CONTEXT/WaitForCallback] STARTED
+    #   approval create callback id [CALLBACK/Callback] STARTED
 
 =head2 output
 
