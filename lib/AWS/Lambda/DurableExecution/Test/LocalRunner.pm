@@ -4,13 +4,19 @@ use utf8;
 use strict;
 use warnings;
 use Carp qw(croak);
+use JSON::XS ();
+use Scalar::Util qw(weaken);
 use Storable qw(dclone);
 use AWS::Lambda::DurableExecution;
+use AWS::Lambda::DurableExecution::Error;
 use AWS::Lambda::DurableExecution::Test::MemoryService;
 use AWS::Lambda::DurableExecution::Test::Result;
 use AWS::Lambda::DurableExecution::Test::Operation;
 
 my $DEFAULT_MAX_INVOCATIONS = 50;
+my $DEFAULT_MAX_INVOKE_DEPTH = 8;
+
+my $JSON = JSON::XS->new->allow_nonref->canonical;
 
 sub new {
     my ($class, %args) = @_;
@@ -18,13 +24,21 @@ sub new {
     croak 'handler is required' unless ref $handler eq 'CODE';
     my $max = $args{max_invocations} // $DEFAULT_MAX_INVOCATIONS;
     croak 'max_invocations must be a positive integer' unless $max =~ /\A[1-9][0-9]*\z/;
+    my $max_depth = $args{max_invoke_depth} // $DEFAULT_MAX_INVOKE_DEPTH;
+    croak 'max_invoke_depth must be a non-negative integer' unless $max_depth =~ /\A[0-9]+\z/;
     my $self = bless {
-        handler         => $handler,
-        max_invocations => $max,
-        lambda_context  => $args{lambda_context},
-        service_args    => {
+        handler           => $handler,
+        max_invocations   => $max,
+        max_invoke_depth  => $max_depth,
+        lambda_context    => $args{lambda_context},
+        service_args      => {
             (defined $args{arn} ? (arn => $args{arn}) : ()),
+            (defined $args{start_time} ? (start_time => $args{start_time}) : ()),
         },
+        # shared with the runners of the invoked durable functions.
+        functions         => $args{_functions} // {},
+        callback_handlers => $args{_callback_handlers} // {},
+        depth             => $args{_depth} // 0,
     }, $class;
     $self->reset;
     return $self;
@@ -34,10 +48,18 @@ sub service { $_[0]->{service} }
 
 sub reset { ## no critic (ProhibitBuiltinHomonyms)
     my $self = shift;
-    $self->{service} = AWS::Lambda::DurableExecution::Test::MemoryService->new(%{ $self->{service_args} });
+    my $service = AWS::Lambda::DurableExecution::Test::MemoryService->new(%{ $self->{service_args} });
+    weaken(my $weak = $self);
+    $service->on_invoke(sub { $weak->_on_invoke(@_) });
+    $self->{service} = $service;
     $self->{last_output} = undef;
+    $self->{invoked} = {};   # operation ID => the runner of the invoked durable function
+    $self->{replied} = {};   # callback IDs that on_callback handled
+    $self->{runner_error} = undef;
     return $self;
 }
+
+sub now { $_[0]->{service}->now }
 
 sub _start {
     my ($self, @args) = @_;
@@ -54,7 +76,12 @@ sub _start {
 sub _invoke_once {
     my $self = shift;
     local $AWS::Lambda::DurableExecution::CLIENT = $self->{service};
+    $self->{runner_error} = undef;
     my $output = $self->{service}->invoke($self->{handler}, lambda_context => $self->{lambda_context});
+    if (defined(my $error = $self->{runner_error})) {
+        $self->{runner_error} = undef;
+        die $error;
+    }
     croak 'the handler returned an unexpected response' unless ref $output eq 'HASH' && defined $output->{Status};
     $self->{last_output} = $output;
     return $output;
@@ -82,14 +109,19 @@ sub run {
     my ($self, @args) = @_;
     $self->_start(@args);
     my $service = $self->{service};
-    # The service invokes the handler when an operation is ready.
-    $service->advance if $self->{last_output} && !$service->has_updates;
+    if ($self->{last_output}) {
+        $self->_continue_invoked;
+        # The service invokes the handler when an operation is ready.
+        $service->advance unless $service->has_updates;
+    }
     my $output;
     for (1 .. $self->{max_invocations}) {
         $output = $self->_invoke_once;
         return $self->_result($output) if $output->{Status} ne 'PENDING';
         # elapse the waits and the step retries.
         next if $service->advance;
+        # the handlers registered by on_callback reply to the callbacks.
+        next if $self->_reply_callbacks;
         # blocked: only the test can complete them.
         return $self->_result($output) if $service->open_callbacks || $service->open_invokes;
         # nothing is pending. the service invokes the handler again.
@@ -121,16 +153,63 @@ sub open_callbacks {
 sub open_callback {
     my ($self, $name) = @_;
     croak 'open_callback: name is required' unless defined $name;
-    my $service = $self->{service};
-    my @ops = grep {
-        my $parent = defined $_->{ParentId} ? $service->operation($_->{ParentId}) : undef;
-        # the callback of wait_for_callback is in a child context that has the name.
-        ($_->{Name} // '') eq $name
-            || ($parent && ($parent->{SubType} // '') eq 'WaitForCallback' && ($parent->{Name} // '') eq $name);
-    } $service->open_callbacks;
+    my @ops = grep { $self->_callback_has_name($_, $name) } $self->{service}->open_callbacks;
     croak "open_callback: " . scalar(@ops) . " callbacks named '$name' are open" if @ops > 1;
     return undef unless @ops;
     return ($self->_wrap(@ops))[0];
+}
+
+# the callback of wait_for_callback is in a child context that has the name.
+sub _callback_names {
+    my ($self, $op) = @_;
+    my @names = defined $op->{Name} ? ($op->{Name}) : ();
+    my $parent = defined $op->{ParentId} ? $self->{service}->operation($op->{ParentId}) : undef;
+    if ($parent && ($parent->{SubType} // '') eq 'WaitForCallback' && defined $parent->{Name}) {
+        push @names, $parent->{Name};
+    }
+    return @names;
+}
+
+sub _callback_has_name {
+    my ($self, $op, $name) = @_;
+    return scalar grep { $_ eq $name } $self->_callback_names($op);
+}
+
+sub on_callback {
+    my ($self, $name, $handler) = @_;
+    croak 'on_callback: name is required' unless defined $name;
+    croak 'on_callback: handler must be a code reference' unless ref $handler eq 'CODE';
+    $self->{callback_handlers}{$name} = $handler;
+    return $self;
+}
+
+# Reply to the open callbacks with the handlers. Returns the number of the completed callbacks.
+sub _reply_callbacks {
+    my $self = shift;
+    my $handlers = $self->{callback_handlers};
+    return 0 unless %$handlers;
+    my $service = $self->{service};
+    my $count = 0;
+    for my $op ($service->open_callbacks) {
+        my $callback_id = $op->{CallbackDetails}{CallbackId};
+        next if $self->{replied}{$callback_id};
+        my ($handler) = map { $handlers->{$_} // () } $self->_callback_names($op);
+        next unless $handler;
+        $self->{replied}{$callback_id} = 1;
+        my %reply = $handler->(($self->_wrap($op))[0]);
+        next unless %reply;
+        if (exists $reply{result}) {
+            $service->complete_callback($callback_id, result => $reply{result});
+        } elsif (exists $reply{error}) {
+            $service->complete_callback($callback_id, status => 'FAILED', error => $reply{error} // {});
+        } elsif ($reply{timeout}) {
+            $service->complete_callback($callback_id, status => 'TIMED_OUT');
+        } else {
+            croak 'on_callback: the handler must return result, error or timeout';
+        }
+        $count++;
+    }
+    return $count;
 }
 
 sub _callback_id {
@@ -177,14 +256,119 @@ sub open_invokes {
 
 # find the open invoke by the operation name, or by the function name.
 sub _find_invoke {
-    my ($self, $method, $name) = @_;
+    my ($self, $method, $name, $all) = @_;
     croak "$method: name is required" unless defined $name;
-    my @open = $self->{service}->open_invokes;
-    my @ops = grep { ($_->{Name} // '') eq $name } @open;
-    @ops = grep { !defined $_->{Name} && ($_->{_invoke}{options}{FunctionName} // '') eq $name } @open unless @ops;
-    croak "$method: no open invoke is named '$name'" unless @ops;
-    croak "$method: " . scalar(@ops) . " invokes named '$name' are open" if @ops > 1;
+    my $service = $self->{service};
+    my @candidates = $all ? $service->find_operations(Type => 'CHAINED_INVOKE') : $service->open_invokes;
+    my @ops = grep { ($_->{Name} // '') eq $name } @candidates;
+    @ops = grep { !defined $_->{Name} && ($_->{_invoke}{options}{FunctionName} // '') eq $name } @candidates unless @ops;
+    my $state = $all ? '' : 'open ';
+    croak "$method: no ${state}invoke is named '$name'" unless @ops;
+    croak "$method: " . scalar(@ops) . " ${state}invokes are named '$name'" if @ops > 1;
     return $ops[0];
+}
+
+sub register_function {
+    my ($self, $function_name, $code) = @_;
+    croak 'register_function: function_name is required' unless defined $function_name && $function_name ne '';
+    croak 'register_function: the function must be a code reference' unless ref $code eq 'CODE';
+    $self->{functions}{$function_name} = { durable => 0, code => $code };
+    return $self;
+}
+
+sub register_durable_function {
+    my ($self, $function_name, $handler) = @_;
+    croak 'register_durable_function: function_name is required' unless defined $function_name && $function_name ne '';
+    croak 'register_durable_function: the handler must be a code reference' unless ref $handler eq 'CODE';
+    $self->{functions}{$function_name} = { durable => 1, code => $handler };
+    return $self;
+}
+
+sub invoked_runner {
+    my ($self, $name) = @_;
+    my $op = $self->_find_invoke('invoked_runner', $name, 1);
+    return $self->{invoked}{ $op->{Id} };
+}
+
+# MemoryService calls it when a chained invoke starts.
+# It returns the completion of the invoke, or an empty list to leave it open.
+sub _on_invoke {
+    my ($self, $op) = @_;
+    my $function = $self->{functions}{ $op->{_invoke}{options}{FunctionName} // '' } or return;
+    my @completion;
+    my $ok = eval {
+        my $payload = $op->{_invoke}{payload};
+        my $input = defined $payload && $payload ne '' ? $JSON->decode($payload) : undef;
+        if ($function->{durable}) {
+            @completion = $self->_run_invoked($op, $function->{code}, $input);
+        } else {
+            @completion = _call_function($function->{code}, $input);
+        }
+        1;
+    };
+    if (!$ok) {
+        # the runner itself failed. report it after the invocation.
+        $self->{runner_error} //= $@;
+        return;
+    }
+    return @completion;
+}
+
+sub _call_function {
+    my ($code, $input) = @_;
+    my $value;
+    my $ok = eval { $value = $code->($input); 1 };
+    if (!$ok) {
+        return (status => 'FAILED', error => AWS::Lambda::DurableExecution::Error->error_object_from($@));
+    }
+    return (result => $JSON->encode($value));
+}
+
+sub _run_invoked {
+    my ($self, $op, $handler, $input) = @_;
+    my $depth = $self->{depth} + 1;
+    if ($depth > $self->{max_invoke_depth}) {
+        croak "chained invokes are nested deeper than max_invoke_depth ($self->{max_invoke_depth})";
+    }
+    my $runner = (ref $self)->new(
+        handler            => $handler,
+        max_invocations    => $self->{max_invocations},
+        max_invoke_depth   => $self->{max_invoke_depth},
+        lambda_context     => $self->{lambda_context},
+        start_time         => $self->now,
+        _functions         => $self->{functions},
+        _callback_handlers => $self->{callback_handlers},
+        _depth             => $depth,
+    );
+    $self->{invoked}{ $op->{Id} } = $runner;
+    return _invoke_completion($runner->run($input));
+}
+
+sub _invoke_completion {
+    my $result = shift;
+    my $status = $result->status;
+    return (result => $result->raw_result) if $status eq 'SUCCEEDED';
+    return (status => 'FAILED', error => $result->raw_error // {}) if $status eq 'FAILED';
+    return; # still running
+}
+
+# continue the invoked durable functions that the test changed.
+# returns the number of the invoked functions that ran.
+sub _continue_invoked {
+    my $self = shift;
+    my $service = $self->{service};
+    my $count = 0;
+    for my $op ($service->open_invokes) {
+        my $runner = $self->{invoked}{ $op->{Id} } or next;
+        # the test may have changed a function that the invoked function invoked.
+        # continuing it may complete a chained invoke of the invoked function.
+        $runner->_continue_invoked;
+        next unless $runner->service->has_updates || $runner->_reply_callbacks;
+        my @completion = _invoke_completion($runner->run);
+        $service->complete_invoke($op->{Id}, @completion) if @completion;
+        $count++;
+    }
+    return $count;
 }
 
 sub complete_invoke {
@@ -260,11 +444,18 @@ It keeps the checkpoints in memory (L<AWS::Lambda::DurableExecution::Test::Memor
 and invokes the handler again and again like the durable execution service does:
 the handler replays the completed operations, and continues from where it suspended.
 
-Time is virtual. C<run> completes the waits and the step retries without sleeping.
+Time is virtual. C<run> completes the waits and the step retries in the order of their due times, without sleeping.
 
 Callbacks and chained invokes don't complete by themselves.
 C<run> returns a C<PENDING> result when the execution waits for them.
 Complete them with the methods below, and call C<run> again.
+Or reply to callbacks automatically with L</on_callback>,
+and run the invoked functions in the test process with L</register_function> and L</register_durable_function>.
+
+The in-memory service rejects the checkpoints that the service rejects,
+such as a step result over 256 KiB and an invoke input over 1 MiB.
+The execution fails with an L<AWS::Lambda::DurableExecution::Error::Checkpoint|AWS::Lambda::DurableExecution::Error>,
+like it does on AWS.
 
 The handler runs in the test process, so mock the functions that your steps call as usual.
 
@@ -292,6 +483,15 @@ The second argument of the handler.
 
 The ARN of the durable execution.
 
+=item start_time
+
+The time when the execution starts, in seconds since the epoch.
+The virtual clock starts at this time. The default is a fixed time.
+
+=item max_invoke_depth
+
+The maximum depth of the nested invokes of registered durable functions. The default is 8.
+
 =back
 
 =head2 run([$event])
@@ -311,8 +511,13 @@ Returns an L<AWS::Lambda::DurableExecution::Test::Result>.
 
 =head2 advance_time
 
-Completes the started waits and makes the step retries ready.
+Moves the virtual clock to the earliest due time of the started waits and the step retries,
+and completes the ones that are due.
 Returns true if any operation changed.
+
+=head2 now
+
+Returns the virtual clock, in seconds since the epoch.
 
 =head2 reset
 
@@ -347,6 +552,21 @@ Sends a heartbeat. It dies if the callback is not open.
 
 Times out the callback.
 
+=head2 on_callback($name => \&handler)
+
+Registers a handler that replies to the callback named C<$name>,
+or to the callback of C<wait_for_callback> named C<$name>.
+When the execution waits for the callback, C<run> calls the handler once with the callback,
+an L<AWS::Lambda::DurableExecution::Test::Operation>.
+The handler returns one of the following lists.
+
+    return (result => $raw_payload);   # completes the callback successfully
+    return (error => \%error);         # fails the callback
+    return (timeout => 1);             # times out the callback
+    return;                            # leaves the callback open
+
+The handlers apply to the invoked durable functions too.
+
 =head2 open_invokes
 
 Returns the chained invokes that wait for the result,
@@ -364,6 +584,42 @@ Fails the chained invoke.
 =head2 timeout_invoke($name), stop_invoke($name)
 
 Times out or stops the chained invoke.
+
+=head2 register_function($function_name => \&function)
+
+Runs C<&function> when the workflow invokes C<$function_name>.
+C<$function_name> must be the same string that the workflow passes to C<invoke>.
+The function receives the input decoded from JSON, and returns the result.
+If it dies, the invoke fails.
+The workflow receives the result in the same invocation, as it does when the invoked function is quick.
+
+    $runner->register_function('tax-function' => sub {
+        my ($input) = @_;
+        return { tax => $input->{price} * 0.1 };
+    });
+
+=head2 register_durable_function($function_name => \&handler)
+
+Runs the durable function C<&handler> in another runner when the workflow invokes C<$function_name>.
+The invoked function has its own checkpoints and its own virtual clock.
+It runs until it completes or waits for a callback or an invoke.
+If it completes, the workflow receives the result in the same invocation.
+If it waits, the invoke stays open.
+Complete the callbacks of the invoked function with L</invoked_runner>, and call C<run> again.
+
+The registered functions apply to the invoked durable functions too.
+
+=head2 invoked_runner($name)
+
+Returns the runner of the durable function that the invoke named C<$name> runs.
+C<$name> is the name of the operation, or the function name if the invoke has no name.
+
+    my $invoked = $runner->invoked_runner('ask-approval');
+    $invoked->send_callback_success(
+        callback_id => $invoked->open_callback('approve')->callback_id,
+        result      => 'yes',
+    );
+    $result = $runner->run;
 
 =head2 service
 
