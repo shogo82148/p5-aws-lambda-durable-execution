@@ -75,6 +75,29 @@ A different version of this module may assign different operation IDs or record 
 so don't update it while executions of the function are running.
 Publish a new version of the function instead.
 
+## Testing
+
+[AWS::Lambda::DurableExecution::Test::LocalRunner](https://metacpan.org/pod/AWS%3A%3ALambda%3A%3ADurableExecution%3A%3ATest%3A%3ALocalRunner) runs the handler in the test process, without AWS.
+It keeps the checkpoints in memory, replays the handler like the service does, and skips the waits.
+
+    use Test::More;
+    use AWS::Lambda::DurableExecution::Test::LocalRunner;
+    require './handler.pl';
+
+    my $runner = AWS::Lambda::DurableExecution::Test::LocalRunner->new(handler => \&handle);
+    my $result = $runner->run({ items => ['apple'] });
+    is $result->status, 'PENDING'; # waits for the approval
+
+    $runner->send_callback_success(
+        callback_id => $runner->open_callback('approval')->callback_id,
+        result      => '"approved"',
+    );
+    $result = $runner->run;
+    is $result->status, 'SUCCEEDED';
+    is $result->operation('create-order')->status, 'SUCCEEDED';
+
+    done_testing;
+
 # FUNCTIONS
 
 ## durable\_execution(\\&workflow, %options)
@@ -84,6 +107,7 @@ Returns a Lambda handler. The following options are available.
 - client
 
     A client of the durable execution APIs. The default is [AWS::Lambda::DurableExecution::Client](https://metacpan.org/pod/AWS%3A%3ALambda%3A%3ADurableExecution%3A%3AClient).
+    [AWS::Lambda::DurableExecution::Test::LocalRunner](https://metacpan.org/pod/AWS%3A%3ALambda%3A%3ADurableExecution%3A%3ATest%3A%3ALocalRunner) can't replace the client given by this option.
 
 # SEE ALSO
 

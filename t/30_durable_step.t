@@ -6,9 +6,7 @@ use Test::More;
 use Test::Deep;
 use JSON::XS qw(decode_json);
 use Encode ();
-use FindBin;
-use lib "$FindBin::Bin/lib";
-use DurableServiceMock;
+use AWS::Lambda::DurableExecution::Test::MemoryService;
 use AWS::Lambda::DurableExecution;
 use AWS::Lambda::DurableExecution::Retry qw(create_retry_strategy retry_none);
 
@@ -23,7 +21,7 @@ sub capture_stderr(&) {
 }
 
 subtest 'simple steps' => sub {
-    my $mock = DurableServiceMock->new;
+    my $mock = AWS::Lambda::DurableExecution::Test::MemoryService->new;
     $mock->start({ name => 'perl' });
     my %calls;
     my $handler = durable_execution(sub {
@@ -60,7 +58,7 @@ subtest 'simple steps' => sub {
 };
 
 subtest 'undefined result' => sub {
-    my $mock = DurableServiceMock->new;
+    my $mock = AWS::Lambda::DurableExecution::Test::MemoryService->new;
     $mock->start({});
     my $handler = durable_execution(sub {
         my ($event, $ctx) = @_;
@@ -75,7 +73,7 @@ subtest 'undefined result' => sub {
 };
 
 subtest 'retry' => sub {
-    my $mock = DurableServiceMock->new;
+    my $mock = AWS::Lambda::DurableExecution::Test::MemoryService->new;
     $mock->start({});
     my @attempts;
     my $handler = durable_execution(sub {
@@ -104,7 +102,7 @@ subtest 'retry' => sub {
 };
 
 subtest 'retry exhausted' => sub {
-    my $mock = DurableServiceMock->new;
+    my $mock = AWS::Lambda::DurableExecution::Test::MemoryService->new;
     $mock->start({});
     my $count = 0;
     my $caught;
@@ -148,7 +146,7 @@ subtest 'retry exhausted' => sub {
 };
 
 subtest 'no retry' => sub {
-    my $mock = DurableServiceMock->new;
+    my $mock = AWS::Lambda::DurableExecution::Test::MemoryService->new;
     $mock->start({});
     my $handler = durable_execution(sub {
         my ($event, $ctx) = @_;
@@ -161,7 +159,7 @@ subtest 'no retry' => sub {
 };
 
 subtest 'at-most-once' => sub {
-    my $mock = DurableServiceMock->new;
+    my $mock = AWS::Lambda::DurableExecution::Test::MemoryService->new;
     $mock->start({});
     my $count = 0;
     my $handler = durable_execution(sub {
@@ -175,17 +173,17 @@ subtest 'at-most-once' => sub {
     is_deeply [ map { $_->{Action} } @{ $checkpoints[0]{updates} } ], ['START'];
 
     # simulate an interruption: the step started but did not finish.
-    my $mock2 = DurableServiceMock->new;
+    my $mock2 = AWS::Lambda::DurableExecution::Test::MemoryService->new;
     $mock2->start({});
     my $interrupted = durable_execution(sub {
         my ($event, $ctx) = @_;
         return $ctx->step('once', sub { die "crash\n" }, { semantics => 'at-most-once' });
     }, client => $mock2);
     # first invocation: START is recorded, then the invocation dies before checkpointing the result.
-    my $real_checkpoint = \&DurableServiceMock::checkpoint;
+    my $real_checkpoint = \&AWS::Lambda::DurableExecution::Test::MemoryService::checkpoint;
     {
         no warnings 'redefine';
-        local *DurableServiceMock::checkpoint = sub {
+        local *AWS::Lambda::DurableExecution::Test::MemoryService::checkpoint = sub {
             my ($self, %args) = @_;
             if (grep { $_->{Action} ne 'START' } @{ $args{updates} }) {
                 AWS::Lambda::DurableExecution::Error::Checkpoint->throw(message => 'lambda crashed');
@@ -214,7 +212,7 @@ subtest 'at-most-once' => sub {
 };
 
 subtest 'user code swallows the suspension' => sub {
-    my $mock = DurableServiceMock->new;
+    my $mock = AWS::Lambda::DurableExecution::Test::MemoryService->new;
     $mock->start({});
     my $handler = durable_execution(sub {
         my ($event, $ctx) = @_;
@@ -226,14 +224,14 @@ subtest 'user code swallows the suspension' => sub {
 };
 
 subtest 'unexpected payload' => sub {
-    my $handler = durable_execution(sub { 'ok' }, client => DurableServiceMock->new);
+    my $handler = durable_execution(sub { 'ok' }, client => AWS::Lambda::DurableExecution::Test::MemoryService->new);
     eval { $handler->({ foo => 'bar' }) };
     isa_ok $@, 'AWS::Lambda::DurableExecution::Error::Execution';
     like $@, qr/Unexpected payload/;
 };
 
 subtest 'pagination of the initial state' => sub {
-    my $mock = DurableServiceMock->new(page_size => 2);
+    my $mock = AWS::Lambda::DurableExecution::Test::MemoryService->new(page_size => 2);
     $mock->start({});
     my $count = 0;
     my $handler = durable_execution(sub {
@@ -251,7 +249,7 @@ subtest 'pagination of the initial state' => sub {
 };
 
 subtest 'revoked checkpoint token' => sub {
-    my $mock = DurableServiceMock->new(revoke_token => sub { 1 });
+    my $mock = AWS::Lambda::DurableExecution::Test::MemoryService->new(revoke_token => sub { 1 });
     $mock->start({});
     my $handler = durable_execution(sub {
         my ($event, $ctx) = @_;
@@ -264,7 +262,7 @@ subtest 'revoked checkpoint token' => sub {
 };
 
 subtest 'large result' => sub {
-    my $mock = DurableServiceMock->new;
+    my $mock = AWS::Lambda::DurableExecution::Test::MemoryService->new;
     $mock->start({});
     local $AWS::Lambda::DurableExecution::RESPONSE_SIZE_LIMIT = 100;
     my $handler = durable_execution(sub {
@@ -278,7 +276,7 @@ subtest 'large result' => sub {
 };
 
 subtest 'large result after JSON escaping' => sub {
-    my $mock = DurableServiceMock->new;
+    my $mock = AWS::Lambda::DurableExecution::Test::MemoryService->new;
     $mock->start({});
     local $AWS::Lambda::DurableExecution::RESPONSE_SIZE_LIMIT = 300;
     my $handler = durable_execution(sub {
@@ -291,7 +289,7 @@ subtest 'large result after JSON escaping' => sub {
 };
 
 subtest 'large error' => sub {
-    my $mock = DurableServiceMock->new;
+    my $mock = AWS::Lambda::DurableExecution::Test::MemoryService->new;
     $mock->start({});
     local $AWS::Lambda::DurableExecution::RESPONSE_SIZE_LIMIT = 1000;
     local $AWS::Lambda::DurableExecution::Error::FIELD_SIZE_LIMIT = 100;
@@ -308,7 +306,7 @@ subtest 'large error' => sub {
 };
 
 subtest 'large custom error object' => sub {
-    my $mock = DurableServiceMock->new;
+    my $mock = AWS::Lambda::DurableExecution::Test::MemoryService->new;
     $mock->start({});
     local $AWS::Lambda::DurableExecution::RESPONSE_SIZE_LIMIT = 1000;
     local $AWS::Lambda::DurableExecution::Error::FIELD_SIZE_LIMIT = 100;
@@ -326,7 +324,7 @@ subtest 'large custom error object' => sub {
 };
 
 subtest 'large step error' => sub {
-    my $mock = DurableServiceMock->new;
+    my $mock = AWS::Lambda::DurableExecution::Test::MemoryService->new;
     $mock->start({});
     local $AWS::Lambda::DurableExecution::Error::FIELD_SIZE_LIMIT = 100;
     my @seen;
@@ -354,7 +352,7 @@ subtest 'large step error' => sub {
 };
 
 subtest 'is_replaying' => sub {
-    my $mock = DurableServiceMock->new;
+    my $mock = AWS::Lambda::DurableExecution::Test::MemoryService->new;
     $mock->start({});
     my @log;
     my $handler = durable_execution(sub {

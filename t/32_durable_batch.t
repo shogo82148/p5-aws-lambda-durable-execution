@@ -5,14 +5,12 @@ use utf8;
 use Test::More;
 use Test::Deep;
 use JSON::XS qw(decode_json);
-use FindBin;
-use lib "$FindBin::Bin/lib";
-use DurableServiceMock;
+use AWS::Lambda::DurableExecution::Test::MemoryService;
 use AWS::Lambda::DurableExecution;
 use AWS::Lambda::DurableExecution::Retry qw(retry_none);
 
 subtest 'map' => sub {
-    my $mock = DurableServiceMock->new;
+    my $mock = AWS::Lambda::DurableExecution::Test::MemoryService->new;
     $mock->start({ items => [1, 2, 3] });
     my $count = 0;
     my $handler = durable_execution(sub {
@@ -48,7 +46,7 @@ subtest 'map' => sub {
 };
 
 subtest 'map with failures' => sub {
-    my $mock = DurableServiceMock->new;
+    my $mock = AWS::Lambda::DurableExecution::Test::MemoryService->new;
     $mock->start({});
     my $handler = durable_execution(sub {
         my ($event, $ctx) = @_;
@@ -76,7 +74,7 @@ subtest 'map with failures' => sub {
 };
 
 subtest 'min_successful' => sub {
-    my $mock = DurableServiceMock->new;
+    my $mock = AWS::Lambda::DurableExecution::Test::MemoryService->new;
     $mock->start({});
     my $count = 0;
     my $handler = durable_execution(sub {
@@ -94,7 +92,7 @@ subtest 'min_successful' => sub {
 };
 
 subtest 'parallel with suspension' => sub {
-    my $mock = DurableServiceMock->new;
+    my $mock = AWS::Lambda::DurableExecution::Test::MemoryService->new;
     $mock->start({});
     my %calls;
     my $handler = durable_execution(sub {
@@ -128,7 +126,7 @@ subtest 'parallel with suspension' => sub {
 };
 
 subtest 'large batch result replays children' => sub {
-    my $mock = DurableServiceMock->new;
+    my $mock = AWS::Lambda::DurableExecution::Test::MemoryService->new;
     $mock->start({});
     local $AWS::Lambda::DurableExecution::Context::CHECKPOINT_SIZE_LIMIT = 100;
     my $count = 0;
@@ -150,7 +148,7 @@ subtest 'large batch result replays children' => sub {
 };
 
 subtest 'large parallel result replays the same branches' => sub {
-    my $mock = DurableServiceMock->new;
+    my $mock = AWS::Lambda::DurableExecution::Test::MemoryService->new;
     $mock->start({});
     local $AWS::Lambda::DurableExecution::Context::CHECKPOINT_SIZE_LIMIT = 100;
     my %calls;
@@ -188,7 +186,7 @@ subtest 'large parallel result replays the same branches' => sub {
 };
 
 subtest 'large batch replay with fewer branches' => sub {
-    my $mock = DurableServiceMock->new;
+    my $mock = AWS::Lambda::DurableExecution::Test::MemoryService->new;
     $mock->start({});
     local $AWS::Lambda::DurableExecution::Context::CHECKPOINT_SIZE_LIMIT = 100;
     my $n = 2;
