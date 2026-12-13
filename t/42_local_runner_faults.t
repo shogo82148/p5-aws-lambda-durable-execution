@@ -228,8 +228,9 @@ subtest 'history events' => sub {
         Input        => { Payload => '{"item":"apple"}', Truncated => JSON::XS::false },
     };
     my ($succeeded) = $result->events('ExecutionSucceeded');
-    is $succeeded->{ExecutionSucceededDetails}{Result}{Payload}, $result->raw_result;
-    ok !$succeeded->{ExecutionSucceededDetails}{Result}{Truncated}, 'the service always tells whether the payload is truncated';
+    is_deeply $succeeded->{ExecutionSucceededDetails}{Result},
+        { Payload => $result->raw_result, Truncated => JSON::XS::false },
+        'the service always tells whether the payload is truncated';
     is $succeeded->{Name}, 'exec-name';
     is scalar($result->events('InvocationCompleted')), $result->invocations;
 
