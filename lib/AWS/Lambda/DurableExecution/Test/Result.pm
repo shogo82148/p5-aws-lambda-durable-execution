@@ -89,6 +89,17 @@ sub _raw_error {
     return $error // {};
 }
 
+# the status and the error, for the messages of the runners.
+sub _status_summary {
+    my $self = shift;
+    my $summary = 'status: ' . ($self->status // '');
+    my $error = $self->raw_error;
+    if (ref $error eq 'HASH' && grep { defined } @$error{qw(ErrorType ErrorMessage)}) {
+        $summary .= ', error: ' . join ': ', grep { defined && $_ ne '' } @$error{qw(ErrorType ErrorMessage)};
+    }
+    return $summary;
+}
+
 sub error {
     my $self = shift;
     my ($error, $truncated) = $self->_raw_error;

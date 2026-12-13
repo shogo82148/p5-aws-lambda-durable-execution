@@ -4,6 +4,7 @@ use utf8;
 use strict;
 use warnings;
 use Carp qw(croak);
+use Scalar::Util qw(blessed);
 use JSON::XS ();
 use Time::HiRes ();
 use AWS::Lambda::DurableExecution::Test::History qw(operations_from_events);
@@ -56,6 +57,9 @@ sub start {
     croak "the response of Invoke has no DurableExecutionArn. is $self->{function_name} a qualified durable function?"
         unless defined $arn && $arn ne '';
     $self->{arn} = $arn;
+    $self->{started} = 1;
+    # the asynchronous invocation returns before the service creates the execution.
+    $self->{pending_creation} = 1;
     return $arn;
 }
 
@@ -63,7 +67,38 @@ sub attach {
     my ($self, $arn) = @_;
     croak 'attach: the execution ARN is required' unless defined $arn && $arn ne '';
     $self->{arn} = $arn;
+    $self->{started} = 0;
+    $self->{pending_creation} = 0;
     return $self;
+}
+
+sub _is_not_found {
+    my $error = shift;
+    return blessed($error) && $error->can('error_code') && ($error->error_code // '') eq 'ResourceNotFoundException';
+}
+
+# returns the execution, or undef if the started execution is not created yet.
+sub _get_execution {
+    my $self = shift;
+    my $arn = $self->{arn};
+    my $execution = eval { $self->{client}->get_durable_execution(durable_execution_arn => $arn) };
+    if (!$execution) {
+        my $error = $@;
+        die $error unless $self->{pending_creation} && _is_not_found($error);
+        return undef;
+    }
+    $self->{pending_creation} = 0;
+    return $execution;
+}
+
+# waits until the started execution is created.
+sub _wait_execution {
+    my ($self, $method, $timeout) = @_;
+    my ($execution) = $self->_poll($method, $timeout, sub {
+        my $execution = $self->_get_execution;
+        return $execution ? ($execution) : ();
+    });
+    return $execution;
 }
 
 sub run {
@@ -78,12 +113,20 @@ sub _events {
     my @events;
     my $marker;
     while (1) {
-        my $out = $self->{client}->get_durable_execution_history(
-            durable_execution_arn  => $arn,
-            include_execution_data => 1,
-            max_items              => 1000,
-            marker                 => $marker,
-        );
+        my $out = eval {
+            $self->{client}->get_durable_execution_history(
+                durable_execution_arn  => $arn,
+                include_execution_data => 1,
+                max_items              => 1000,
+                marker                 => $marker,
+            );
+        };
+        if (!$out) {
+            my $error = $@;
+            # the history may be behind the execution just after it is created.
+            die $error unless $self->{started} && !@events && _is_not_found($error);
+            return [];
+        }
         push @events, @{ $out->{Events} // [] };
         $marker = $out->{NextMarker};
         last unless defined $marker && $marker ne '';
@@ -128,8 +171,8 @@ sub _build_result {
 
 sub result {
     my $self = shift;
-    my $arn = $self->_arn('result');
-    my $execution = $self->{client}->get_durable_execution(durable_execution_arn => $arn);
+    $self->_arn('result');
+    my $execution = $self->_get_execution // $self->_wait_execution('result');
     return $self->_build_result($execution);
 }
 
@@ -140,16 +183,19 @@ sub _poll {
     while (1) {
         my @found = $check->();
         return @found if @found;
-        croak "$method: timed out after $timeout seconds" if Time::HiRes::time() >= $deadline;
+        if (Time::HiRes::time() >= $deadline) {
+            croak "$method: the execution $self->{arn} is not found after $timeout seconds" if $self->{pending_creation};
+            croak "$method: timed out after $timeout seconds";
+        }
         Time::HiRes::sleep($self->{poll_interval});
     }
 }
 
 sub wait_for_result {
     my ($self, %args) = @_;
-    my $arn = $self->_arn('wait_for_result');
+    $self->_arn('wait_for_result');
     my ($execution) = $self->_poll('wait_for_result', $args{timeout}, sub {
-        my $execution = $self->{client}->get_durable_execution(durable_execution_arn => $arn);
+        my $execution = $self->_get_execution or return ();
         return $TERMINAL{ $execution->{Status} // '' } ? ($execution) : ();
     });
     return $self->_build_result($execution);
@@ -180,15 +226,15 @@ sub _callback_has_name {
 sub wait_for_callback {
     my ($self, $name, %args) = @_;
     croak 'wait_for_callback: name is required' unless defined $name;
-    my $arn = $self->_arn('wait_for_callback');
+    $self->_arn('wait_for_callback');
     my ($callback) = $self->_poll('wait_for_callback', $args{timeout}, sub {
-        my $execution = $self->{client}->get_durable_execution(durable_execution_arn => $arn);
+        my $execution = $self->_get_execution or return;
         my $result = $self->_build_result($execution);
         my @ops = grep { $_->status eq 'STARTED' && _callback_has_name($_, $name) } $result->operations(type => 'CALLBACK');
         croak "wait_for_callback: " . scalar(@ops) . " callbacks named '$name' are open" if @ops > 1;
         return @ops if @ops;
         if ($result->status ne 'PENDING') {
-            croak "wait_for_callback: the execution doesn't wait for the callback named '$name' (status: " . $result->status . ')';
+            croak "wait_for_callback: the execution doesn't wait for the callback named '$name' (" . $result->_status_summary . ')';
         }
         return;
     });
@@ -286,6 +332,8 @@ The default timeout of waiting, in seconds. The default is 300.
 =head2 start([$event, %options])
 
 Invokes the function asynchronously, and returns the ARN of the execution.
+The service creates the execution after Invoke returns,
+so the other methods wait until the execution is found.
 The C<execution_name> option names the execution. Invoking with the same name doesn't start another execution.
 
 =head2 attach($execution_arn)

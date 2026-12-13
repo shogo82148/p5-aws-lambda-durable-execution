@@ -57,6 +57,8 @@ sub new {
     my ($class, %args) = @_;
     my $self = bless {
         arn          => $args{arn} // 'arn:aws:lambda:us-east-1:123456789012:function:test:$LATEST/durable-execution/exec-name/exec-id',
+        # the execution timeout of the durable configuration, in seconds. only recorded in the history.
+        execution_timeout => $args{execution_timeout},
         operations   => {},
         order        => [],
         token_seq    => 0,
@@ -111,6 +113,18 @@ sub execution_id {
     return $parts[-1];
 }
 
+sub execution_name {
+    my $self = shift;
+    my @parts = split m{/}, $self->{arn};
+    return $parts[-2];
+}
+
+# the execution in the history events.
+sub _execution_event_op {
+    my $self = shift;
+    return { Id => $self->execution_id, Name => $self->execution_name };
+}
+
 sub is_started {
     my $self = shift;
     return exists $self->{operations}{ $self->execution_id };
@@ -126,8 +140,9 @@ sub start {
         StartTimestamp   => $self->{now},
         ExecutionDetails => { InputPayload => $JSON->encode($input // {}) },
     });
-    $self->_record_event('ExecutionStarted', { Id => $self->execution_id }, {
-        Input => { Payload => $self->{operations}{ $self->execution_id }{ExecutionDetails}{InputPayload} },
+    $self->_record_event('ExecutionStarted', $self->_execution_event_op, {
+        Input            => _payload($self->{operations}{ $self->execution_id }{ExecutionDetails}{InputPayload}),
+        ExecutionTimeout => $self->{execution_timeout},
     });
 }
 
@@ -151,7 +166,8 @@ sub _record_event {
 
 sub _payload {
     my $payload = shift;
-    return defined $payload ? { Payload => $payload } : undef;
+    # the service always tells whether the payload is truncated.
+    return defined $payload ? { Payload => $payload, Truncated => JSON::XS::false } : undef;
 }
 
 # record the event of a checkpointed update.
@@ -648,7 +664,7 @@ sub _record_invocation {
     return unless ref $output eq 'HASH';
     my $status = $output->{Status} // '';
     my $completed = $self->{completed} // {};
-    my $execution = { Id => $self->execution_id };
+    my $execution = $self->_execution_event_op;
     if ($status eq 'SUCCEEDED') {
         my $result = $output->{Result};
         $result = $completed->{Result} if !defined $result || $result eq '';
