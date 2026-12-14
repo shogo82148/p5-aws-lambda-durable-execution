@@ -80,7 +80,10 @@
          "web" : "https://github.com/shogo82148/p5-aws-lambda-durable-execution"
       }
    },
-   "version" : "0.01",
+   "version" : "0.1.0",
+   "x_contributors" : [
+      "dependabot[bot] <49699333+dependabot[bot]@users.noreply.github.com>"
+   ],
    "x_serialization_backend" : "JSON::PP version 4.16",
    "x_static_install" : 1
 }

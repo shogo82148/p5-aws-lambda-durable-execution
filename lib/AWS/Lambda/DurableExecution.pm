@@ -4,7 +4,7 @@ use utf8;
 use strict;
 use warnings;
 
-our $VERSION = "0.01";
+our $VERSION = "0.1.0";
 
 use Carp qw(croak);
 use Encode ();
