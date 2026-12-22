@@ -19,7 +19,7 @@ Create the function with the following settings:
 
 - Runtime: `provided.al2023`
 - Handler: `handler.handle`
-- Layer: the Perl runtime layer of [AWS::Lambda::AL2023](https://metacpan.org/pod/AWS::Lambda::AL2023)
+- Layer: the Perl 5.44 runtime layer of [AWS::Lambda::AL2023](https://metacpan.org/pod/AWS::Lambda::AL2023)
 - Durable configuration: enabled
 - Execution role: the `AWSLambdaBasicDurableExecutionRolePolicy` managed policy
   (`lambda:CheckpointDurableExecution` and `lambda:GetDurableExecutionState`)
